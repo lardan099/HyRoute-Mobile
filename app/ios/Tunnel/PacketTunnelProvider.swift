@@ -224,6 +224,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
     worker.async {
+      HyRouteRecordVPNError(self.journalPath, "vpn_provider_stop", "NEProviderStopReason", Int32(clamping: reason.rawValue))
       self.generation += 1
       self.cancelGeodataStart(.cancelled)
       self.networkMonitor?.cancel()

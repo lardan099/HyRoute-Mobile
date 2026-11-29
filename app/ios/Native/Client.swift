@@ -731,13 +731,14 @@ final class Client: ObservableObject, VPNCommandTarget {
       do {
         try await connection.fetchLastDisconnectError()
       } catch {
-        await self.logVPNError(error, event: "vpn_ios_error")
-        guard self.attemptID == attempt, self.vpnStatus != .connected else { return }
         let detail = error as NSError
-        if event == "vpn_start_failed", self.mayRetryExtension,
-           self.vpnStatus == .disconnected || self.vpnStatus == .invalid,
-           detail.domain == NEVPNConnectionErrorDomain,
-           NEVPNConnectionError(rawValue: detail.code) == .pluginFailed {
+        let duringStartup = event == "vpn_start_failed"
+        let pluginFailed = detail.domain == NEVPNConnectionErrorDomain &&
+          NEVPNConnectionError(rawValue: detail.code) == .pluginFailed
+        await self.logVPNError(error, event: pluginFailed ? "vpn_ios_plugin_failed" : "vpn_ios_error")
+        guard self.attemptID == attempt, self.vpnStatus != .connected else { return }
+        if duringStartup, pluginFailed, self.mayRetryExtension,
+           self.vpnStatus == .disconnected || self.vpnStatus == .invalid {
           self.mayRetryExtension = false
           self.vpnFailure = nil
           self.vpnBusy = true
@@ -749,9 +750,10 @@ final class Client: ObservableObject, VPNCommandTarget {
         if detail.domain == TunnelStartError.errorDomain,
            let tunnelError = TunnelStartError(rawValue: detail.code) {
           self.vpnFailure = tunnelError.userMessage
-        } else if detail.domain == NEVPNConnectionErrorDomain,
-                  NEVPNConnectionError(rawValue: detail.code) == .pluginFailed {
-          self.vpnFailure = "iOS не смогла запустить VPN-расширение (код \(detail.code))."
+        } else if pluginFailed {
+          self.vpnFailure = duringStartup
+            ? "VPN-расширение iOS завершилось во время запуска (код \(detail.code))."
+            : "VPN-расширение iOS неожиданно завершилось при активном VPN (код \(detail.code))."
         } else {
           self.vpnFailure = message + " Код \(detail.code)."
         }

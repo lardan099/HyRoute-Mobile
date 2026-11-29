@@ -108,6 +108,18 @@ func TestVPNJournalKeepsOnlySafeSystemErrorDetails(t *testing.T) {
 	}
 }
 
+func TestVPNJournalDistinguishesPluginFailureFromProviderStopReason(t *testing.T) {
+	dir := t.TempDir()
+	app, tunnel := filepath.Join(dir, "app.json"), filepath.Join(dir, "tunnel.json")
+	RecordVPNError(app, "vpn_ios_plugin_failed", "NEVPNConnectionErrorDomain", 12)
+	RecordVPNError(tunnel, "vpn_provider_stop", "NEProviderStopReason", 12)
+	log := VPNJournal(app, tunnel)
+	if !strings.Contains(log, "VPN-расширение iOS неожиданно завершилось (NEVPNConnectionErrorDomain, код 12)") ||
+		!strings.Contains(log, "iOS передала расширению причину остановки (NEProviderStopReason, код 12)") {
+		t.Fatalf("unexpected journal: %s", log)
+	}
+}
+
 func TestVPNJournalEventsKeepAbsoluteTime(t *testing.T) {
 	dir := t.TempDir()
 	app, provider := filepath.Join(dir, "app.json"), filepath.Join(dir, "provider.json")
