@@ -398,6 +398,44 @@ func testVPNChainRecovery(t *testing.T, raw, endpoint string, stall func()) {
 	if got := first.checkChains(2*time.Second, endpoint); got != "healthy" {
 		t.Fatalf("working chain reported %q", got)
 	}
+	probeStarted := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	blockedEndpoint := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case probeStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseProbe:
+		}
+	}))
+	defer blockedEndpoint.Close()
+	defer close(releaseProbe)
+	const probeTimeout = 800 * time.Millisecond
+	probeResult := make(chan string, 1)
+	go func() { probeResult <- first.checkChains(probeTimeout, blockedEndpoint.URL) }()
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked health probe never reached its endpoint")
+	}
+	response, err = user.Get(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil || string(body) != "hyroute-vpn-test" {
+		t.Fatalf("ordinary traffic did not succeed during the blocked probe: %v", err)
+	}
+	if got := <-probeResult; got != "healthy" {
+		t.Fatalf("blocked health endpoint marked a chain carrying traffic %q", got)
+	}
+	started := time.Now()
+	if got := first.checkChains(probeTimeout, blockedEndpoint.URL, endpoint); got != "healthy" || time.Since(started) >= probeTimeout {
+		t.Fatalf("working backup endpoint had to wait for the blocked endpoint: %q after %s", got, time.Since(started))
+	}
 	stall()
 	for _, want := range []string{"failed", "restart"} {
 		if got := first.checkChains(400*time.Millisecond, endpoint); got != want {

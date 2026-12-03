@@ -193,8 +193,9 @@ func (p *trafficOutbound) Process(ctx context.Context, link *transport.Link, dia
 		return p.Outbound.Process(ctx, link, dialer)
 	}
 	if p.network.health != nil && (inbound.Tag == "hyroute-tun" || p.network.balancers[inbound.Tag]) {
-		if finish := p.network.health.use(p.tag); finish != nil {
+		if finish, responses := p.network.health.use(p.tag); finish != nil {
 			defer finish()
+			link = &transport.Link{Reader: link.Reader, Writer: chainResponseWriter{Writer: link.Writer, responses: responses}}
 		}
 	}
 	if !journal.enabled.Load() {
