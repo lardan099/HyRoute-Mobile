@@ -60,6 +60,11 @@ jobs:
           go get -tool "golang.org/x/mobile/cmd/gobind@${MOBILE_TOOLS_VERSION}"
           go install golang.org/x/mobile/cmd/gobind golang.org/x/mobile/cmd/gomobile
           go env GOPATH | sed 's|$|/bin|' >> "$GITHUB_PATH"
+      - name: Prepare Xray UDP patch
+        shell: bash
+        run: |
+          xray="$(go run ./tools/xraypatch "$RUNNER_TEMP/hyroute-xray")"
+          go mod edit -replace "github.com/xtls/xray-core=$xray"
       - name: Test mobile Go code
         shell: bash
         run: |
@@ -106,7 +111,7 @@ jobs:
         run: |
           [[ "$IOS_BINDINGS_RUN" =~ ^[0-9]+$ ]]
           source="$(gh run view "$IOS_BINDINGS_RUN" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)"
-          git diff --exit-code "$source" "$GITHUB_SHA" -- go.mod go.sum internal mobile
+          git diff --exit-code "$source" "$GITHUB_SHA" -- go.mod go.sum internal mobile tools/xraypatch .github/workflows/mobile-bindings.yml
           mkdir -p dist
           download="$(mktemp -d)"
           gh run download "$IOS_BINDINGS_RUN" --repo "$GITHUB_REPOSITORY" --name HyRouteCore-iOS --dir "$download"

@@ -74,11 +74,16 @@ flutter build apk --debug --no-pub --target-platform android-arm64,android-x64
 
 ## Проверка
 
-Проверки ядра запускаются из корня репозитория. Требуется Go 1.27.
+Проверки ядра запускаются из корня репозитория. Требуется Go 1.27. Для сборки привязок и проверок ядра используется локальная копия Xray с патчем синхронизации UDP. CI подставляет её в `go.mod` перед сборкой привязок. Для локальных проверок можно использовать отдельный файл модуля.
 
 ```sh
-go test ./...
-go vet ./...
+work="$(mktemp -d)"
+xray="$(go run ./tools/xraypatch "$work")"
+cp go.mod "$work/hyroute.mod"
+cp go.sum "$work/hyroute.sum"
+go mod edit -modfile "$work/hyroute.mod" -replace "github.com/xtls/xray-core=$xray"
+go test -modfile "$work/hyroute.mod" ./...
+go vet -modfile "$work/hyroute.mod" ./...
 ```
 
 Flutter-тесты и статический анализ работают без нативных привязок.
@@ -96,4 +101,4 @@ iOS workflow запускает проверки совместимости хр
 
 ## Лицензия и безопасность
 
-Код HyRoute Mobile распространяется под [MIT](LICENSE). Встроенный [Xray-core v26.10.31](https://github.com/XTLS/Xray-core/tree/a4a3dff5b20c) распространяется под [MPL 2.0](https://github.com/XTLS/Xray-core/blob/a4a3dff5b20c/LICENSE). Принципы хранения данных и работы VPN описаны в [SECURITY.md](SECURITY.md).
+Код HyRoute Mobile распространяется под [MIT](LICENSE). Встроенный [Xray-core v26.10.31](https://github.com/XTLS/Xray-core/tree/a4a3dff5b20c) и [патч синхронизации UDP](tools/xraypatch/main.go) распространяются под [MPL 2.0](https://github.com/XTLS/Xray-core/blob/a4a3dff5b20c/LICENSE). Принципы хранения данных и работы VPN описаны в [SECURITY.md](SECURITY.md).
