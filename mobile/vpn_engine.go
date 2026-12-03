@@ -235,7 +235,7 @@ func (p *vpnConfiguration) start(ctx context.Context, hooks VPNPlatform) (*core.
 type vpnFlowRouter struct {
 	routing.Router
 	vpnContextValue
-	groupChecks map[string]*initialGroupCheck
+	groupChecks map[string]*serverGroupSelector
 }
 
 type vpnFlowRoute struct {
@@ -250,7 +250,9 @@ func (r vpnFlowRoute) GetRuleTag() string             { return "" }
 func (r *vpnFlowRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if r.configuration.balancers[ctx.GetInboundTag()] {
 		if check := r.groupChecks[ctx.GetInboundTag()]; check != nil {
-			check.wait.Do(check.awaitResults)
+			if tag := check.selectPrimary(); tag != "" {
+				return vpnFlowRoute{ctx, tag}, nil
+			}
 		}
 		return r.Router.PickRoute(ctx)
 	}

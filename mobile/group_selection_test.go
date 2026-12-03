@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
+	"github.com/xtls/xray-core/app/observatory"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -27,6 +28,7 @@ func TestMainServerGroupChoosesOnFirstFlow(t *testing.T) {
 				{"FastestPrimary", serverGroup{Primary: []string{"slow", "fast"}, Reserve: "reserve"}, "fast"},
 				{"FailedFirstPrimary", serverGroup{Primary: []string{"failed", "slow"}}, "slow"},
 				{"ReserveAfterFailure", serverGroup{Primary: []string{"failed"}, Reserve: "reserve"}, "reserve"},
+				{"UnresponsivePrimary", serverGroup{Primary: []string{"unresponsive", "fast"}, Reserve: "reserve"}, "fast"},
 			}
 			for _, tc := range testCases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -41,14 +43,19 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 	t.Helper()
 	var servers []hysteria.Profile
 	addresses := make(map[string]string)
+	releaseProbe := make(chan struct{})
+	defer close(releaseProbe)
 	for _, member := range []struct {
 		id    string
 		delay time.Duration
-	}{{"slow", 180 * time.Millisecond}, {"fast", 80 * time.Millisecond}, {"reserve", 0}, {"failed", 0}} {
+	}{{"slow", 180 * time.Millisecond}, {"fast", 80 * time.Millisecond}, {"reserve", 0}, {"failed", 0}, {"unresponsive", 0}} {
 		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/probe" {
 				if member.id == "failed" {
 					panic(http.ErrAbortHandler)
+				}
+				if member.id == "unresponsive" {
+					<-releaseProbe
 				}
 				time.Sleep(member.delay)
 				w.WriteHeader(http.StatusNoContent)
@@ -106,7 +113,7 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 		},
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	client := &http.Client{Transport: transport, Timeout: 1500 * time.Millisecond}
 	res, err := client.Get("http://127.0.0.1:1/traffic")
 	if err != nil {
 		t.Fatal(err)
@@ -118,5 +125,34 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 	}
 	if string(body) != want {
 		t.Fatalf("first flow used %q, want %q", body, want)
+	}
+}
+
+func TestServerGroupKeepsItsHealthyNodeUntilThereIsAClearImprovement(t *testing.T) {
+	selector := serverGroupSelector{primary: []string{"a", "b"}}
+	for _, sample := range []struct {
+		a, b int64
+		want string
+	}{
+		{100, 130, "a"},
+		{115, 90, "a"},
+		{145, 95, "a"},
+		{146, 95, "b"},
+		{82, 97, "b"},
+	} {
+		report := []*observatory.OutboundStatus{
+			{OutboundTag: "a", Alive: true, Delay: sample.a},
+			{OutboundTag: "b", Alive: true, Delay: sample.b},
+			{OutboundTag: "reserve", Alive: true, Delay: 1},
+		}
+		if got := selector.pickMeasured(report); got != sample.want {
+			t.Fatalf("with sample %+v selected %q", sample, got)
+		}
+	}
+	if got := selector.pickMeasured([]*observatory.OutboundStatus{
+		{OutboundTag: "a", Alive: true, Delay: 150},
+		{OutboundTag: "b", Alive: false},
+	}); got != "a" {
+		t.Fatalf("failed active node should switch immediately, selected %q", got)
 	}
 }

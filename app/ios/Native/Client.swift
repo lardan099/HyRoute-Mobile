@@ -219,6 +219,11 @@ actor NativeCore {
 
 @MainActor
 final class Client: ObservableObject, VPNCommandTarget {
+  private struct PreparedVPNLaunch {
+    let state: String
+    let geodata: Data
+  }
+
   static let shared = Client()
   private let core = NativeCore.shared
   private var manager: NETunnelProviderManager?
@@ -278,11 +283,12 @@ final class Client: ObservableObject, VPNCommandTarget {
     restartingVPN = true
     defer { restartingVPN = false }
     vpnFailure = nil
+    guard let prepared = await prepareVPNLaunch() else { return }
     await stopVPN()
     guard vpnFailure == nil else { return }
     do { try await waitForCommandStatus(connected: false) }
     catch { vpnFailure = error.localizedDescription; return }
-    await startVPN()
+    await startVPN(prepared: prepared)
   }
 
   private func stopVPN() async {
@@ -306,7 +312,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     syncVPNStatus()
   }
 
-  private func startVPN() async {
+  private func startVPN(prepared: PreparedVPNLaunch? = nil) async {
     guard state.selected != nil, !vpnStatus.isActiveTunnel, vpnStatus != .disconnecting else { return }
     attemptID = UUID()
     startupReport = nil
@@ -314,7 +320,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     defer { vpnBusy = false }
     mayRetryExtension = true
     await core.record("vpn_request")
-    await launchVPN()
+    await launchVPN(prepared: prepared)
   }
 
   func runCommand(_ command: VPNCommand) async throws -> VPNCommand.Result {
@@ -374,8 +380,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     }
   }
 
-  private func launchVPN() async {
-    startingFingerprint = nil
+  private func prepareVPNLaunch() async -> PreparedVPNLaunch? {
     do {
       let snapshot = try await core.vpnState()
       let unavailableGeo = await core.unavailableGeo(in: snapshot)
@@ -384,15 +389,37 @@ final class Client: ObservableObject, VPNCommandTarget {
         let shown = unavailableGeo.prefix(4).joined(separator: ", ")
         let extra = unavailableGeo.count > 4 ? " и ещё \(unavailableGeo.count - 4)" : ""
         vpnFailure = "Недоступны категории \(shown)\(extra). В «Правилах» откройте «Настройки», затем «Базы правил». Обновите базы или выберите доступные категории."
-        return
+        return nil
       }
       do {
-        try await requestTunnel(snapshot)
+        return PreparedVPNLaunch(state: snapshot, geodata: try await core.geodataSnapshot(for: snapshot))
+      } catch {
+        await logVPNError(error, event: "vpn_geo_bundle_error")
+        vpnFailure = "Не удалось подготовить категории GeoSite/GeoIP. Проверьте базы в настройках правил."
+      }
+    } catch {
+      await logVPNError(error, event: "vpn_state_error")
+      vpnFailure = "Не удалось прочитать настройки VPN. Подробности в журнале."
+    }
+    return nil
+  }
+
+  private func launchVPN(prepared: PreparedVPNLaunch? = nil) async {
+    startingFingerprint = nil
+    let launch: PreparedVPNLaunch
+    if let prepared { launch = prepared }
+    else {
+      guard let prepared = await prepareVPNLaunch() else { return }
+      launch = prepared
+    }
+    do {
+      do {
+        try await requestTunnel(launch)
       } catch let error as NEVPNError where error.code == .configurationStale {
         await core.record("vpn_preferences_stale")
-        try await requestTunnel(snapshot)
+        try await requestTunnel(launch)
       }
-      startingFingerprint = vpnFingerprint(snapshot)
+      startingFingerprint = vpnFingerprint(launch.state)
       watchStartup()
       await core.record("vpn_handoff")
     } catch CoreError.missingTunnelExtension {
@@ -407,7 +434,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     }
   }
 
-  private func requestTunnel(_ snapshot: String) async throws {
+  private func requestTunnel(_ launch: PreparedVPNLaunch) async throws {
     let current = try await vpnManager()
     if !current.isEnabled {
       await core.record("vpn_permission")
@@ -446,17 +473,12 @@ final class Client: ObservableObject, VPNCommandTarget {
     }
     guard let updatedSession = current.connection as? NETunnelProviderSession else { throw CoreError.invalidResult }
     guard !activeStatuses.contains(updatedSession.status) else { return }
-    try await startManualTunnel(snapshot, with: updatedSession)
+    try await startManualTunnel(launch, with: updatedSession)
   }
 
-  private func startManualTunnel(_ snapshot: String, with session: NETunnelProviderSession) async throws {
-    let geodata: Data
-    do { geodata = try await core.geodataSnapshot(for: snapshot) }
-    catch {
-      await logVPNError(error, event: "vpn_geo_bundle_error")
-      throw ClientMessage(text: "Не удалось подготовить категории GeoSite/GeoIP. Проверьте базы в настройках правил.")
-    }
-    var options: [String: NSObject] = ["state": snapshot as NSString, "trafficLogging": NSNumber(value: trafficLogging)]
+  private func startManualTunnel(_ launch: PreparedVPNLaunch, with session: NETunnelProviderSession) async throws {
+    let geodata = launch.geodata
+    var options: [String: NSObject] = ["state": launch.state as NSString, "trafficLogging": NSNumber(value: trafficLogging)]
     if geodata.isEmpty {
       try session.startTunnel(options: options)
       return
