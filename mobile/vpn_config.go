@@ -241,13 +241,16 @@ func (p *VPNPlan) RulePackages() string { return p.router.AndroidPackages() }
 func (p *VPNPlan) DNSServer() string    { return vpnDNS }
 
 type vpnConfiguration struct {
-	plan               *VPNPlan
-	xray               map[string]any
-	balancers          map[string]bool
-	initialGroupChecks map[string][]string
-	labels             map[string]string
-	traffic            *trafficJournal
-	health             *chainHealth
+	plan           *VPNPlan
+	xray           map[string]any
+	balancers      map[string]bool
+	groups         map[string]serverGroupRoute
+	groupProbeURL  string
+	hysteriaGroups map[string]string
+	hysteriaVision map[string]string
+	labels         map[string]string
+	traffic        *trafficJournal
+	health         *chainHealth
 }
 
 func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(context.Context, string) netip.Addr) (*vpnConfiguration, error) {
@@ -263,7 +266,7 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 	var balances, routeRules []any
 	var observation *vless.Balance
 	balancers := make(map[string]bool)
-	initialGroupChecks := make(map[string][]string)
+	groups := make(map[string]serverGroupRoute)
 	labels := map[string]string{directTag: "Напрямую", blockTag: "Блокировка", splitDNSTag: "Раздельный DNS"}
 	resolved := make(map[string]netip.Addr)
 	resolveOnce := func(host string) netip.Addr {
@@ -293,19 +296,15 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 		}
 		prefix := target.tag + "-node-"
 		tag := target.tag + "-balancer"
-		var balance vless.Balance
 		if len(target.group) > 0 {
-			nodes, config, primaryTags, err := p.groupOutbounds(target, prefix, tag, resolveOnce, labels)
+			nodes, group, err := p.groupOutbounds(target, prefix, resolveOnce, labels)
 			if err != nil {
 				return nil, err
 			}
 			outbounds = append(outbounds, nodes...)
-			balances = append(balances, config)
-			if len(nodes) > 1 {
-				initialGroupChecks[tag] = primaryTags
-			}
+			groups[tag] = group
 		} else {
-			balance = *profile.Balance
+			balance := *profile.Balance
 			ips := make([]netip.Addr, len(balance.Nodes))
 			for i, node := range balance.Nodes {
 				ips[i] = resolveOnce(node.Host)
@@ -323,16 +322,16 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 			}
 			outbounds = append(outbounds, nodes...)
 			balances = append(balances, config)
+			prefixes = append(prefixes, prefix)
+			routeRules = append(routeRules, map[string]any{"type": "field", "inboundTag": []string{tag}, "balancerTag": tag})
+			if observation == nil || target.profile.ID == p.selected {
+				observation = &balance
+			}
 		}
 		outbounds = append(outbounds, map[string]any{
 			"tag": target.tag, "protocol": "loopback", "settings": map[string]any{"inboundTag": tag},
 		})
-		prefixes = append(prefixes, prefix)
-		routeRules = append(routeRules, map[string]any{"type": "field", "inboundTag": []string{tag}, "balancerTag": tag})
 		balancers[tag] = true
-		if observation == nil || target.profile.ID == p.selected {
-			observation = &balance
-		}
 	}
 	config := map[string]any{
 		"log":       map[string]any{"loglevel": "none", "access": "none", "dnsLog": false},
@@ -349,8 +348,10 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 		config["burstObservatory"] = observation.Observatory(prefixes)
 	}
 	prepared := &vpnConfiguration{
-		plan: p, xray: config, balancers: balancers, initialGroupChecks: initialGroupChecks, labels: labels,
+		plan: p, xray: config, balancers: balancers, groups: groups, groupProbeURL: vless.ProbeURL, labels: labels,
 	}
+	outbounds = prepared.addHysteriaChainEntries(outbounds)
+	config["outbounds"] = outbounds
 	if !p.android {
 		prepared.traffic = new(trafficJournal)
 		prepared.health = newChainHealth(outbounds)
@@ -358,7 +359,7 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 	return prepared, nil
 }
 
-func (p *VPNPlan) groupOutbounds(target vpnProfile, prefix, tag string, resolve func(string) netip.Addr, labels map[string]string) ([]any, map[string]any, []string, error) {
+func (p *VPNPlan) groupOutbounds(target vpnProfile, prefix string, resolve func(string) netip.Addr, labels map[string]string) ([]any, serverGroupRoute, error) {
 	var outbounds []any
 	var primaryTags []string
 	var fallback string
@@ -395,12 +396,9 @@ func (p *VPNPlan) groupOutbounds(target vpnProfile, prefix, tag string, resolve 
 		}
 	}
 	if len(outbounds) == 0 {
-		return nil, nil, nil, errors.New("серверы группы недоступны")
+		return nil, serverGroupRoute{}, errors.New("серверы группы недоступны")
 	}
-	return outbounds, map[string]any{
-		"tag": tag, "selector": []string{prefix}, "fallbackTag": fallback,
-		"strategy": map[string]any{"type": "leastPing"},
-	}, primaryTags, nil
+	return outbounds, serverGroupRoute{primary: primaryTags, fallback: fallback}, nil
 }
 
 func profileOutbound(p hysteria.Profile, ip netip.Addr, tag string) (map[string]any, error) {

@@ -135,6 +135,11 @@ func (s *VPNSession) checkChains(timeout time.Duration, destinations ...string) 
 }
 
 func probeChain(ctx context.Context, active *core.Instance, tag, endpoint string) bool {
+	// Any authenticated HTTPS response proves the chain transported traffic.
+	return vpnProbeHTTPStatus(ctx, active, tag, endpoint) != 0
+}
+
+func vpnProbeHTTPStatus(ctx context.Context, active *core.Instance, tag, endpoint string) int {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
@@ -148,16 +153,15 @@ func probeChain(ctx context.Context, active *core.Instance, tag, endpoint string
 	defer transport.CloseIdleConnections()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return false
+		return 0
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 	response, err := client.Do(request)
 	if err != nil {
-		return false
+		return 0
 	}
 	_ = response.Body.Close()
-	// Any authenticated HTTPS response proves the chain transported traffic.
-	return true
+	return response.StatusCode
 }

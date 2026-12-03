@@ -210,6 +210,43 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 		Ports: fmt.Sprint(port), Auth: auth, TLS: hysteria.TLS{PinSHA256: fmt.Sprintf("%x", sha256.Sum256(cert.Certificate[0]))},
 	}
 	t.Run("Single", func(t *testing.T) { assertVPNRoundTrip(t, exit, endpoint.URL) })
+	t.Run("ViaVisionUDP443", func(t *testing.T) {
+		const credential = "00000000-0000-4000-8000-000000000003"
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entryPort := listener.Addr().(*net.TCPAddr).Port
+		_ = listener.Close()
+		startVPNTestServer(t, fmt.Sprintf(`{"log":{"loglevel":"none","access":"none"},
+			"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless",
+			  "settings":{"decryption":"none","clients":[{"id":%q,"flow":"xtls-rprx-vision"}]},
+			  "streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificate":[%q],"key":[%q]}]}}}],
+			"outbounds":[{"protocol":"freedom","settings":{"redirect":"127.0.0.1:%d",
+			  "finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}]}`,
+			entryPort, credential, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}),
+			pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), port))
+		vision := hysteria.Profile{
+			ID: "vision", Name: "Vision entry", Protocol: hysteria.ProtoVLESS, Host: "127.0.0.1", Ports: fmt.Sprint(entryPort),
+			VLESS: vless.Settings{ID: credential, Flow: vless.FlowVision, Security: "tls", PinSHA256: exit.TLS.PinSHA256},
+		}
+		for _, entry := range []string{"vision", "group"} {
+			t.Run(entry, func(t *testing.T) {
+				via := exit
+				// The entry forwards UDP/443 to the unprivileged local Hysteria port.
+				via.Ports = "443"
+				state := clientState{
+					Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: []hysteria.Profile{via, vision}}}},
+					Settings: clientSettings{
+						Selected: via.ID,
+						Routing:  json.RawMessage(fmt.Sprintf(`{"defaultAction":"tunnel","viaProfiles":{"hy2":%q}}`, entry)),
+					},
+					ServerGroups: []serverGroup{{ID: "group", Name: "Vision group", Primary: []string{vision.ID}}},
+				}
+				assertVPNStateRoundTrip(t, encodeNetworkTestState(t, state), endpoint.URL)
+			})
+		}
+	})
 	t.Run("ViaGroupReserve", func(t *testing.T) {
 		const credential = "00000000-0000-4000-8000-000000000002"
 		upstream, err := net.Listen("tcp4", "127.0.0.1:0")

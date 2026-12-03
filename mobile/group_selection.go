@@ -2,13 +2,13 @@ package mobile
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/extension"
 )
 
 // Allow the default three-second probe to report before routing initial flows.
@@ -16,48 +16,100 @@ const (
 	initialGroupCheckTimeout = 3500 * time.Millisecond
 	initialGroupProbeGrace   = 200 * time.Millisecond
 	groupSwitchToleranceMS   = 50
+	groupProbeInterval       = 30 * time.Second
+	groupProbeTimeout        = 3 * time.Second
 )
 
+type serverGroupRoute struct {
+	primary  []string
+	fallback string
+}
+
 type serverGroupSelector struct {
+	serverGroupRoute
 	ready    sync.Once
 	ctx      context.Context
-	observer extension.Observatory
-	primary  []string
 	mu       sync.Mutex
 	current  string
+	statuses []*observatory.OutboundStatus
 }
 
-func (r *vpnFlowRouter) prepareGroupChecks(ctx context.Context) error {
-	if len(r.configuration.initialGroupChecks) == 0 {
-		return nil
+func (r *vpnFlowRouter) prepareGroupChecks(ctx context.Context) {
+	if len(r.configuration.groups) == 0 {
+		return
 	}
-	return core.RequireFeatures(ctx, func(observer extension.Observatory) error {
-		r.groupChecks = make(map[string]*serverGroupSelector, len(r.configuration.initialGroupChecks))
-		for tag, primary := range r.configuration.initialGroupChecks {
-			r.groupChecks[tag] = &serverGroupSelector{ctx: ctx, observer: observer, primary: primary}
+	groupContext, cancel := context.WithCancel(ctx)
+	r.cancelGroups = cancel
+	r.groupChecks = make(map[string]*serverGroupSelector, len(r.configuration.groups))
+	for tag, group := range r.configuration.groups {
+		r.groupChecks[tag] = &serverGroupSelector{
+			serverGroupRoute: group,
+			ctx:              groupContext,
+			statuses:         make([]*observatory.OutboundStatus, len(group.primary)),
 		}
-		return nil
-	})
+	}
 }
 
-func (c *serverGroupSelector) selectPrimary() string {
+func (r *vpnFlowRouter) startGroupChecks(instance *core.Instance) {
+	if len(r.groupChecks) == 0 {
+		return
+	}
+	slots := make(chan struct{}, 16)
+	for _, group := range r.groupChecks {
+		if group.needsProbes() {
+			go group.monitor(instance, r.configuration.groupProbeURL, slots)
+		}
+	}
+}
+
+func (c *serverGroupSelector) needsProbes() bool {
+	return len(c.primary) > 1 || (len(c.primary) == 1 && c.primary[0] != c.fallback)
+}
+
+func (c *serverGroupSelector) selectOutbound() string {
+	if !c.needsProbes() {
+		return c.fallback
+	}
 	c.ready.Do(c.awaitResults)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	statuses, ok := c.observation(c.ctx)
-	if !ok {
-		return ""
+	if tag := c.pickMeasured(c.statuses); tag != "" {
+		return tag
 	}
-	return c.pickMeasured(statuses)
+	return c.fallback
 }
 
-func (c *serverGroupSelector) observation(ctx context.Context) ([]*observatory.OutboundStatus, bool) {
-	report, err := c.observer.GetObservation(ctx)
-	result, ok := report.(*observatory.ObservationResult)
-	if err != nil || !ok {
-		return nil, false
+func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots chan struct{}) {
+	for c.ctx.Err() == nil {
+		var probes sync.WaitGroup
+		for index, tag := range c.primary {
+			probes.Go(func() {
+				select {
+				case slots <- struct{}{}:
+					defer func() { <-slots }()
+				case <-c.ctx.Done():
+					return
+				}
+				ctx, cancel := context.WithTimeout(c.ctx, groupProbeTimeout)
+				defer cancel()
+				started := time.Now()
+				status := vpnProbeHTTPStatus(ctx, instance, tag, url)
+				c.mu.Lock()
+				c.statuses[index] = &observatory.OutboundStatus{
+					OutboundTag: tag, Alive: status == http.StatusNoContent, Delay: max(1, time.Since(started).Milliseconds()),
+				}
+				c.mu.Unlock()
+			})
+		}
+		probes.Wait()
+		timer := time.NewTimer(groupProbeInterval)
+		select {
+		case <-c.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
-	return result.Status, true
 }
 
 func (c *serverGroupSelector) awaitResults() {
@@ -67,19 +119,17 @@ func (c *serverGroupSelector) awaitResults() {
 	defer ticker.Stop()
 	var graceEnds time.Time
 	for {
-		statuses, ok := c.observation(ctx)
-		if !ok {
-			return
-		}
 		count := 0
-		for _, status := range statuses {
-			if slices.Contains(c.primary, status.OutboundTag) {
+		c.mu.Lock()
+		for _, status := range c.statuses {
+			if status != nil {
 				count++
 				if status.Alive && graceEnds.IsZero() {
 					graceEnds = time.Now().Add(initialGroupProbeGrace)
 				}
 			}
 		}
+		c.mu.Unlock()
 		if count == len(c.primary) || (!graceEnds.IsZero() && !time.Now().Before(graceEnds)) {
 			return
 		}
@@ -95,6 +145,9 @@ func (c *serverGroupSelector) pickMeasured(statuses []*observatory.OutboundStatu
 	var best, active *observatory.OutboundStatus
 	bestOrder := len(c.primary)
 	for _, status := range statuses {
+		if status == nil {
+			continue
+		}
 		order := slices.Index(c.primary, status.OutboundTag)
 		if !status.Alive || order < 0 {
 			continue

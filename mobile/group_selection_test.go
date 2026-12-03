@@ -29,6 +29,7 @@ func TestMainServerGroupChoosesOnFirstFlow(t *testing.T) {
 				{"FailedFirstPrimary", serverGroup{Primary: []string{"failed", "slow"}}, "slow"},
 				{"ReserveAfterFailure", serverGroup{Primary: []string{"failed"}, Reserve: "reserve"}, "reserve"},
 				{"UnresponsivePrimary", serverGroup{Primary: []string{"unresponsive", "fast"}, Reserve: "reserve"}, "fast"},
+				{"BadHTTPStatus", serverGroup{Primary: []string{"badStatus", "slow"}}, "slow"},
 			}
 			for _, tc := range testCases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -48,7 +49,7 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 	for _, member := range []struct {
 		id    string
 		delay time.Duration
-	}{{"slow", 180 * time.Millisecond}, {"fast", 80 * time.Millisecond}, {"reserve", 0}, {"failed", 0}, {"unresponsive", 0}} {
+	}{{"slow", 180 * time.Millisecond}, {"fast", 80 * time.Millisecond}, {"reserve", 0}, {"failed", 0}, {"unresponsive", 0}, {"badStatus", 0}} {
 		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/probe" {
 				if member.id == "failed" {
@@ -56,6 +57,10 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 				}
 				if member.id == "unresponsive" {
 					<-releaseProbe
+				}
+				if member.id == "badStatus" {
+					w.WriteHeader(http.StatusBadGateway)
+					return
 				}
 				time.Sleep(member.delay)
 				w.WriteHeader(http.StatusNoContent)
@@ -95,8 +100,7 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 			delete(out, "streamSettings")
 		}
 	}
-	observation := config.xray["burstObservatory"].(map[string]any)
-	observation["pingConfig"].(map[string]any)["destination"] = "http://127.0.0.1:1/probe"
+	config.groupProbeURL = "http://127.0.0.1:1/probe"
 	instance, err := config.start(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +133,7 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 }
 
 func TestServerGroupKeepsItsHealthyNodeUntilThereIsAClearImprovement(t *testing.T) {
-	selector := serverGroupSelector{primary: []string{"a", "b"}}
+	selector := serverGroupSelector{serverGroupRoute: serverGroupRoute{primary: []string{"a", "b"}}}
 	for _, sample := range []struct {
 		a, b int64
 		want string
