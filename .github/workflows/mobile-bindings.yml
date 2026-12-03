@@ -172,6 +172,8 @@ jobs:
           "$RUNNER_TEMP/hyroute-command-test"
           swiftc -o "$RUNNER_TEMP/hyroute-traffic-test" Native/TrafficJournalTransfer.swift NativeTests/TrafficJournalTransferTests.swift
           "$RUNNER_TEMP/hyroute-traffic-test"
+          swiftc -o "$RUNNER_TEMP/hyroute-packet-test" Tunnel/PacketSocket.swift NativeTests/PacketSocketTests.swift
+          "$RUNNER_TEMP/hyroute-packet-test"
       - name: Build unsigned iPhone IPA
         if: inputs.build_apps && matrix.platform == 'iOS'
         working-directory: app/ios

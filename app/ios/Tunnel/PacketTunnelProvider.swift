@@ -365,16 +365,14 @@ private final class PacketBridge {
   private let fd: Int32
   private let flow: NEPacketTunnelFlow
   private let queue: DispatchQueue
+  private var receiveBuffer = [UInt8](repeating: 0, count: 65_540)
   private var reader: DispatchSourceRead?
   private var closed = false
 
   init(flow: NEPacketTunnelFlow, queue: DispatchQueue) throws {
-    var descriptors: [Int32] = [-1, -1]
-    guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &descriptors) == 0 else {
-      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-    }
-    fd = descriptors[0]
-    coreFD = descriptors[1]
+    let descriptors = try PacketSocket.makePair()
+    fd = descriptors.interface
+    coreFD = descriptors.core
     self.flow = flow
     self.queue = queue
   }
@@ -399,31 +397,37 @@ private final class PacketBridge {
   private func readInterface() {
     flow.readPackets { [weak self] packets, families in
       guard let self else { return }
-      self.queue.async {
-        guard !self.closed else { return }
-        for (packet, family) in zip(packets, families) {
-          let version = family.int32Value
-          guard version == AF_INET || version == AF_INET6 else { continue }
-          var framed = Data([0, 0, 0, UInt8(version)])
-          framed.append(packet)
-          _ = framed.withUnsafeBytes { Darwin.send(self.fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
+      self.queue.async { self.forward(packets, families) }
+    }
+  }
+
+  private func forward(_ packets: [Data], _ families: [NSNumber], from start: Int = 0, retries: Int = 8) {
+    guard !closed else { return }
+    for index in start..<min(packets.count, families.count) {
+      let family = families[index].int32Value
+      guard family == AF_INET || family == AF_INET6 else { continue }
+      if PacketSocket.send(packets[index], family: family, to: fd) == .retry, retries > 0 {
+        // Keep one batch in flight and let the core drain the socket.
+        queue.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in
+          self?.forward(packets, families, from: index, retries: retries - 1)
         }
-        self.readInterface()
+        return
       }
     }
+    readInterface()
   }
 
   private func writeToInterface() {
     guard !closed else { return }
-    var buffer = [UInt8](repeating: 0, count: 65_540)
     var packets: [Data] = []
     var families: [NSNumber] = []
+    let descriptor = fd
     for _ in 0..<64 {
-      let count = buffer.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
+      let count = receiveBuffer.withUnsafeMutableBytes { Darwin.recv(descriptor, $0.baseAddress, $0.count, MSG_DONTWAIT) }
       guard count > 4 else { break }
-      let family = Int32(buffer[3])
+      let family = Int32(receiveBuffer[3])
       guard family == AF_INET || family == AF_INET6 else { continue }
-      packets.append(Data(buffer[4..<count]))
+      packets.append(Data(receiveBuffer[4..<count]))
       families.append(NSNumber(value: family))
     }
     if !packets.isEmpty { _ = flow.writePackets(packets, withProtocols: families) }

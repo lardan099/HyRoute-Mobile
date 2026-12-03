@@ -31,6 +31,7 @@
 		A10000000000000000000025 /* Dashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000027; };
 		A10000000000000000000026 /* TrafficJournalTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000028; };
 		A10000000000000000000027 /* TrafficJournalTransfer.swift in Tunnel Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000028; };
+		A10000000000000000000028 /* PacketSocket.swift in Tunnel Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000029; };
 
 		B10000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HyRouteApp.swift; sourceTree = "<group>"; };
 		B10000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Client.swift; sourceTree = "<group>"; };
@@ -59,6 +60,7 @@
 		B10000000000000000000026 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VPNActions.swift; sourceTree = "<group>"; };
 		B10000000000000000000027 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dashboard.swift; sourceTree = "<group>"; };
 		B10000000000000000000028 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrafficJournalTransfer.swift; sourceTree = "<group>"; };
+		B10000000000000000000029 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketSocket.swift; sourceTree = "<group>"; };
 
 		C10000000000000000000001 = {
 			isa = PBXGroup;
@@ -87,7 +89,7 @@
 		C10000000000000000000006 = {isa = PBXGroup; children = (B10000000000000000000021); path = NativeUITests; sourceTree = "<group>"; };
 		C10000000000000000000005 = {
 			isa = PBXGroup;
-			children = (B10000000000000000000014, B10000000000000000000015, B10000000000000000000017);
+			children = (B10000000000000000000014, B10000000000000000000015, B10000000000000000000017, B10000000000000000000029);
 			path = Tunnel;
 			sourceTree = "<group>";
 		};
@@ -146,7 +148,7 @@
 		D10000000000000000000007 = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (A10000000000000000000011, A10000000000000000000012, A10000000000000000000013, A10000000000000000000017, A10000000000000000000022, A10000000000000000000027);
+			files = (A10000000000000000000011, A10000000000000000000012, A10000000000000000000013, A10000000000000000000017, A10000000000000000000022, A10000000000000000000027, A10000000000000000000028);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		D10000000000000000000008 = {
