@@ -1100,7 +1100,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   String? _refreshError(Subscription item) {
     if (_refreshingSubscription == item.id) return null;
     final error = _refreshErrors[item.id];
-    if (error != null || !item.refreshFailed) return error;
+    if (error != null) return error;
+    if (!item.refreshFailed) return item.refreshIssue;
     final issue = item.refreshIssue ?? 'Обновление не удалось.';
     return '$issue Список сохранён.';
   }

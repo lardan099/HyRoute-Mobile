@@ -880,7 +880,7 @@ final class Client: ObservableObject, VPNCommandTarget {
   func refreshIssue(_ item: Subscription) -> String? {
     guard refreshingSubscription != item.id else { return nil }
     if refreshErrors.contains(item.id) { return "Не удалось сохранить обновление. Список сохранён." }
-    guard item.refreshFailed == true else { return nil }
+    guard item.refreshFailed == true else { return item.refreshIssue }
     return (item.refreshIssue ?? "Обновление не удалось.") + " Список сохранён."
   }
 

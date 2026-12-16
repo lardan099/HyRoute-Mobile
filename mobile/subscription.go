@@ -263,7 +263,7 @@ func MergeSubscription(previousJSON, importedJSON, referencedIDsJSON string) (st
 	if err := json.Unmarshal([]byte(importedJSON), &fresh); err != nil || len(fresh.Servers) == 0 {
 		return "", errors.New("в новой подписке нет серверов")
 	}
-	if replacesXrayBalancer(previous.Servers, fresh.Servers) {
+	if len(missingBalances(previous.Servers, fresh.Servers)) != 0 {
 		return "", errors.New("панель не вернула конфигурацию балансировщика Xray. Сохранён предыдущий профиль")
 	}
 	var referenced []string
@@ -272,6 +272,12 @@ func MergeSubscription(previousJSON, importedJSON, referencedIDsJSON string) (st
 			return "", errors.New("список используемых серверов повреждён")
 		}
 	}
+	fresh.mergeServers(previous, referenced)
+	raw, err := json.Marshal(fresh)
+	return string(raw), err
+}
+
+func (fresh *importedSubscription) mergeServers(previous importedSubscription, referenced []string) {
 	keep := make(map[string]bool, len(referenced))
 	for _, id := range referenced {
 		keep[id] = true
@@ -279,21 +285,47 @@ func MergeSubscription(previousJSON, importedJSON, referencedIDsJSON string) (st
 	fresh.Servers, _ = subscription.Merge(previous.Servers, "", fresh.Servers, func(id string) bool {
 		return keep[id]
 	}, rand.Text)
-	raw, err := json.Marshal(fresh)
-	return string(raw), err
 }
 
-func replacesXrayBalancer(previous, fresh []hysteria.Profile) bool {
+func missingBalances(previous, fresh []hysteria.Profile) map[string][]hysteria.Profile {
 	balancers := make(map[string]bool, len(fresh))
 	for _, server := range fresh {
 		balancers[server.Name] = balancers[server.Name] || server.Balance != nil
 	}
+	missing := make(map[string][]hysteria.Profile)
 	for _, server := range previous {
 		if balanced, found := balancers[server.Name]; server.Balance != nil && found && !balanced {
-			return true
+			if server.Missing {
+				if _, exists := missing[server.Name]; !exists {
+					missing[server.Name] = nil
+				}
+				continue
+			}
+			missing[server.Name] = append(missing[server.Name], server)
 		}
 	}
-	return false
+	return missing
+}
+
+// Some panels send a single placeholder link under a balancer's name
+// when their optional JSON response is unavailable. Never route through it.
+func (fresh *importedSubscription) retainBalances(previous importedSubscription) (partial, usable bool) {
+	missing := missingBalances(previous.Servers, fresh.Servers)
+	if len(missing) == 0 {
+		return false, true
+	}
+	servers := make([]hysteria.Profile, 0, len(fresh.Servers))
+	for _, server := range fresh.Servers {
+		if saved, conflict := missing[server.Name]; conflict {
+			servers = append(servers, saved...)
+			missing[server.Name] = nil
+			continue
+		}
+		servers = append(servers, server)
+		usable = true
+	}
+	fresh.Servers = servers
+	return true, usable
 }
 
 func marshalSubscription(result importedSubscription) (string, error) {

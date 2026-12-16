@@ -171,7 +171,7 @@ func autoRefreshSubscriptions(ctx context.Context, raw string, now time.Time, fe
 	changed := false
 	for index := range state.Subscriptions {
 		item := &state.Subscriptions[index]
-		if item.URL == "" || now.Sub(time.Unix(item.RefreshedAt, 0)) < 24*time.Hour ||
+		if item.URL == "" || (item.RefreshIssue == "" && now.Sub(time.Unix(item.RefreshedAt, 0)) < 24*time.Hour) ||
 			now.Sub(time.Unix(item.AttemptedAt, 0)) < time.Hour || ctx.Err() != nil {
 			continue
 		}
@@ -216,26 +216,25 @@ func applyRefreshedSubscription(state *clientState, index int, fresh string, now
 	for _, group := range state.ServerGroups {
 		references = append(references, group.memberIDs()...)
 	}
-	ids, err := json.Marshal(references)
-	if err != nil {
-		return err
+	var next importedSubscription
+	if err := json.Unmarshal([]byte(fresh), &next); err != nil || len(next.Servers) == 0 {
+		return errors.New("в новой подписке нет серверов")
 	}
-	previous, err := json.Marshal(item.Snapshot)
-	if err != nil {
-		return err
-	}
-	merged, err := MergeSubscription(string(previous), fresh, string(ids))
-	if err != nil {
-		return err
-	}
-	item.Snapshot = importedSubscription{}
-	if err := json.Unmarshal([]byte(merged), &item.Snapshot); err != nil {
-		return err
-	}
-	item.RefreshedAt = now.Unix()
 	item.AttemptedAt = now.Unix()
+	partial, usable := next.retainBalances(item.Snapshot)
+	if !usable {
+		item.RefreshFailed = true
+		item.RefreshIssue = "Провайдер не прислал настройки автовыбора."
+		return nil
+	}
+	next.mergeServers(item.Snapshot, references)
+	item.Snapshot = next
+	item.RefreshedAt = now.Unix()
 	item.RefreshFailed = false
 	item.RefreshIssue = ""
+	if partial {
+		item.RefreshIssue = "Серверы обновлены. Для автовыбора остались прежние настройки."
+	}
 	return nil
 }
 
@@ -363,9 +362,7 @@ func ClientStateView(raw string) (string, error) {
 		preview.RefreshedAt = item.RefreshedAt
 		preview.AttemptedAt = item.AttemptedAt
 		preview.RefreshFailed = item.RefreshFailed || item.AttemptedAt > item.RefreshedAt
-		if preview.RefreshFailed {
-			preview.RefreshIssue = item.RefreshIssue
-		}
+		preview.RefreshIssue = item.RefreshIssue
 		view.Subscriptions = append(view.Subscriptions, preview)
 	}
 	servers, order := state.groupCandidates()
