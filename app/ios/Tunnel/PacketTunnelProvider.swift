@@ -17,6 +17,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var prepared: NSObject?
   private var trafficLogging = false
   private var trafficSnapshot: TrafficJournalTransfer?
+  private var vpnJournalSnapshot: TrafficJournalTransfer?
   private var networkMonitor: NWPathMonitor?
   private var chainRecovery = ChainRecoveryPolicy()
   private var probe: NSObject?
@@ -247,7 +248,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     worker.async {
       if data.count <= 256, let command = try? JSONDecoder().decode(TrafficCommand.self, from: data) {
         if command.action == .vpnJournal {
-          completionHandler?(Data(HyRouteVPNJournalEvents("", self.journalPath).utf8))
+          let path = self.journalPath
+          let reply = TrafficJournalTransfer.vpnJournalReply(command, snapshot: &self.vpnJournalSnapshot) {
+            Data(HyRouteVPNJournalEvents("", path).utf8)
+          }
+          completionHandler?(reply)
           return
         }
         guard let session = self.session else {

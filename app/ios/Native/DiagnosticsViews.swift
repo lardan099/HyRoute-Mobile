@@ -167,15 +167,8 @@ final class ProbeHandle {
 
 extension NETunnelProviderSession {
   func hyRouteMessage(_ message: Data) async throws -> Data {
-    return try await withCheckedThrowingContinuation { continuation in
-      do {
-        try sendProviderMessage(message) { response in
-          if let response { continuation.resume(returning: response) }
-          else { continuation.resume(throwing: ProbeError.unavailable) }
-        }
-      } catch {
-        continuation.resume(throwing: error)
-      }
+    try await ProviderReply.receive { reply in
+      try sendProviderMessage(message, responseHandler: reply)
     }
   }
 }
@@ -185,12 +178,18 @@ struct VPNJournalPage: View {
   @State private var events: [VPNJournalEvent] = []
   @State private var loading = true
   @State private var failed = false
+  @State private var providerFailed = false
+  @State private var reading = false
 
   var body: some View {
     let calendar = Calendar.autoupdatingCurrent
     let days = Dictionary(grouping: events) { calendar.startOfDay(for: $0.date) }
     return List {
       if loading { ProgressView("Читаем журнал") }
+      if providerFailed {
+        Text("Журнал расширения недоступен. Потяните вниз, чтобы повторить запрос.")
+          .foregroundStyle(HyStyle.failure).listRowBackground(HyStyle.surface)
+      }
       if failed || (!loading && events.isEmpty) {
         Label(failed ? "Не удалось прочитать журнал" : "Событий пока нет",
               systemImage: failed ? "exclamationmark.circle" : "clock")
@@ -218,8 +217,13 @@ struct VPNJournalPage: View {
     .navigationBarTitleDisplayMode(.inline)
     .refreshable { await load() }
     .task {
+      var previous: NEVPNStatus?
       while !Task.isCancelled {
-        await load()
+        let current = client.vpnStatus
+        if previous != current || current == .connected || current == .reasserting {
+          await load()
+          previous = current
+        }
         do { try await Task.sleep(for: .seconds(1)) } catch { return }
       }
     }
@@ -233,10 +237,17 @@ struct VPNJournalPage: View {
   }
 
   private func load() async {
+    guard !reading else { return }
+    reading = true
+    defer { reading = false }
     do {
-      events = try await client.journal()
+      let result = try await client.journal()
+      guard !Task.isCancelled else { return }
+      events = result.events
+      providerFailed = result.providerFailed
       failed = false
     } catch {
+      guard !Task.isCancelled else { return }
       failed = true
     }
     loading = false
