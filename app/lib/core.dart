@@ -294,6 +294,7 @@ class Subscription {
     this.refreshedAt,
     this.attemptedAt,
     this.refreshFailed = false,
+    this.refreshIssue,
   });
 
   factory Subscription.fromJson(Map<String, dynamic> json) {
@@ -312,6 +313,7 @@ class Subscription {
       refreshedAt: json['refreshedAt'] as int?,
       attemptedAt: json['attemptedAt'] as int?,
       refreshFailed: json['refreshFailed'] == true,
+      refreshIssue: json['refreshIssue'] as String?,
     );
   }
 
@@ -325,6 +327,7 @@ class Subscription {
   final int? refreshedAt;
   final int? attemptedAt;
   final bool refreshFailed;
+  final String? refreshIssue;
 }
 
 class RoutingProfile {

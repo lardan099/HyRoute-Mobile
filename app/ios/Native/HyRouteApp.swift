@@ -378,8 +378,8 @@ private struct SubscriptionsPage: View {
                 Text(item.name).font(.headline).foregroundStyle(HyStyle.ink)
                 Text("Серверов: \(item.servers.filter { $0.missing != true }.count)")
                   .font(.footnote).foregroundStyle(HyStyle.muted)
-                if client.refreshFailed(item) {
-                  Text("Обновление не удалось").font(.footnote).foregroundStyle(HyStyle.failure)
+                if let message = client.refreshIssue(item) {
+                  Text(message).font(.footnote).foregroundStyle(HyStyle.failure)
                 }
               }
               .fixedSize(horizontal: false, vertical: true)
@@ -485,8 +485,8 @@ struct SubscriptionPage: View {
         HStack(spacing: 8) { subscriptionActions(item, singleLine: true) }
         VStack(spacing: 8) { subscriptionActions(item, singleLine: false) }
       }
-      if client.refreshFailed(item) {
-        Text("Обновление не удалось. Список сохранён.")
+      if let message = client.refreshIssue(item) {
+        Text(message)
           .font(.subheadline).foregroundStyle(HyStyle.failure)
           .accessibilityIdentifier("subscription-refresh-error")
       }

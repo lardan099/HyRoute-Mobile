@@ -221,8 +221,8 @@ private struct DashboardSubscription: View {
         .accessibilityIdentifier("dashboard-probe-\(item.id)")
       }
       .padding(.vertical, 5)
-      if client.refreshFailed(item) {
-        Text("Обновление не удалось. Список сохранён.")
+      if let message = client.refreshIssue(item) {
+        Text(message)
           .font(.footnote).foregroundStyle(HyStyle.failure)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 14).padding(.bottom, 8)

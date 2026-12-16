@@ -50,6 +50,7 @@ type subscriptionPreview struct {
 	RefreshedAt   int64           `json:"refreshedAt,omitempty"`
 	AttemptedAt   int64           `json:"attemptedAt,omitempty"`
 	RefreshFailed bool            `json:"refreshFailed,omitempty"`
+	RefreshIssue  string          `json:"refreshIssue,omitempty"`
 }
 
 func previewSubscription(id string, imported importedSubscription) subscriptionPreview {

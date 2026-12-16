@@ -152,7 +152,10 @@ final class ProbeHandle {
 
   func cancel() async {
     if let session {
-      _ = try? await send(ProbeCommand(action: .cancel, token: token), to: session)
+      // The parent task may already be cancelled. Cleanup needs no reply.
+      if let message = try? JSONEncoder().encode(ProbeCommand(action: .cancel, token: token)) {
+        try? session.sendProviderMessage(message, responseHandler: nil)
+      }
     } else if let localProbe {
       HyRouteCancelProbe(localProbe)
       self.localProbe = nil
@@ -187,7 +190,7 @@ struct VPNJournalPage: View {
     return List {
       if loading { ProgressView("Читаем журнал") }
       if providerFailed {
-        Text("Журнал расширения недоступен. Потяните вниз, чтобы повторить запрос.")
+        Text("Журнал расширения недоступен. " + VPNStorage.providerHint + " Потяните вниз, чтобы повторить запрос.")
           .foregroundStyle(HyStyle.failure).listRowBackground(HyStyle.surface)
       }
       if failed || (!loading && events.isEmpty) {
@@ -220,7 +223,7 @@ struct VPNJournalPage: View {
       var previous: NEVPNStatus?
       while !Task.isCancelled {
         let current = client.vpnStatus
-        if previous != current || current == .connected || current == .reasserting {
+        if previous != current || (!providerFailed && (current == .connected || current == .reasserting)) {
           await load()
           previous = current
         }
@@ -359,20 +362,23 @@ struct TrafficJournalPage: View {
     .task(id: client.vpnStatus) {
       readIssue = nil
       guard client.vpnStatus == .connected else { return }
+      var failures = 0
       while !Task.isCancelled {
         if !writing {
           do {
             try await client.refreshTrafficLog()
+            failures = 0
             if !Task.isCancelled { readIssue = nil }
           } catch {
+            failures += 1
             if !Task.isCancelled {
               readIssue = error is DecodingError || error is TrafficJournalTransfer.InvalidResponse
                 ? "Не удалось прочитать ответ журнала VPN."
-                : "VPN не ответил на запрос журнала."
+                : "VPN не ответил на запрос журнала. " + VPNStorage.providerHint
             }
           }
         }
-        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        do { try await Task.sleep(for: .seconds(failures >= 3 ? 15 : 2)) } catch { return }
       }
     }
     .toolbar {
@@ -417,6 +423,10 @@ struct TrafficJournalPage: View {
     writing = true
     defer { writing = false }
     do { try await operation(); issue = nil }
-    catch { issue = "Не удалось изменить журнал. Повторите после подключения VPN." }
+    catch {
+      issue = client.vpnStatus == .connected
+        ? "Не удалось изменить журнал. " + VPNStorage.providerHint
+        : "Не удалось изменить журнал. Повторите после подключения VPN."
+    }
   }
 }

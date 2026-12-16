@@ -441,6 +441,7 @@ void main() {
             refreshedAt: 1795400000,
             attemptedAt: 1795400100,
             refreshFailed: true,
+            refreshIssue: 'Сервер подписки ответил HTTP 403.',
             servers: [
               Server(id: 'demo', name: 'Рабочий сервер', protocol: 'VLESS'),
             ],
@@ -451,7 +452,7 @@ void main() {
     await _tap(tester, 'Подписки');
     await _tap(tester, 'Подписка с лимитом');
     expect(find.text('1 ГиБ из 10 ГиБ'), findsOneWidget);
-    expect(find.textContaining('Обновление не удалось'), findsOneWidget);
+    expect(find.textContaining('HTTP 403. Список сохранён.'), findsOneWidget);
     expect(find.text('Рабочий сервер'), findsOneWidget);
   });
 

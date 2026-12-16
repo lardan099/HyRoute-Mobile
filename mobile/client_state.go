@@ -17,6 +17,7 @@ type savedSubscription struct {
 	RefreshedAt   int64                `json:"refreshedAt,omitempty"`
 	AttemptedAt   int64                `json:"attemptedAt,omitempty"`
 	RefreshFailed bool                 `json:"refreshFailed,omitempty"`
+	RefreshIssue  string               `json:"refreshIssue,omitempty"`
 }
 
 type clientSettings struct {
@@ -149,6 +150,7 @@ func attemptClientSubscriptionRefresh(state clientState, index int, now time.Tim
 	fresh, err := fetch(item.URL)
 	if err != nil {
 		item.RefreshFailed = true
+		item.RefreshIssue = SubscriptionImportMessage(err.Error())
 	} else if err := applyRefreshedSubscription(&state, index, fresh, now); err != nil {
 		return "", err
 	}
@@ -173,11 +175,17 @@ func autoRefreshSubscriptions(ctx context.Context, raw string, now time.Time, fe
 			now.Sub(time.Unix(item.AttemptedAt, 0)) < time.Hour || ctx.Err() != nil {
 			continue
 		}
+		fresh, err := fetch(ctx, item.URL)
+		// Expiring the OS background task does not tell us anything about
+		// the subscription. Keep completed updates and retry this one later.
+		if err != nil && ctx.Err() != nil {
+			break
+		}
 		changed = true
 		item.AttemptedAt = now.Unix()
-		fresh, err := fetch(ctx, item.URL)
 		if err != nil {
 			item.RefreshFailed = true
+			item.RefreshIssue = SubscriptionImportMessage(err.Error())
 			continue
 		}
 		if err := applyRefreshedSubscription(&state, index, fresh, now); err != nil {
@@ -227,6 +235,7 @@ func applyRefreshedSubscription(state *clientState, index int, fresh string, now
 	item.RefreshedAt = now.Unix()
 	item.AttemptedAt = now.Unix()
 	item.RefreshFailed = false
+	item.RefreshIssue = ""
 	return nil
 }
 
@@ -354,6 +363,9 @@ func ClientStateView(raw string) (string, error) {
 		preview.RefreshedAt = item.RefreshedAt
 		preview.AttemptedAt = item.AttemptedAt
 		preview.RefreshFailed = item.RefreshFailed || item.AttemptedAt > item.RefreshedAt
+		if preview.RefreshFailed {
+			preview.RefreshIssue = item.RefreshIssue
+		}
 		view.Subscriptions = append(view.Subscriptions, preview)
 	}
 	servers, order := state.groupCandidates()

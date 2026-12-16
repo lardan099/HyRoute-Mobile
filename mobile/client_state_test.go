@@ -72,6 +72,19 @@ func TestAutomaticSubscriptionRefreshPreservesFailuresAndLocalInputs(t *testing.
 	}
 }
 
+func TestCancelledRefreshDoesNotMarkSubscriptionFailedOrDelayRetry(t *testing.T) {
+	const raw = `{"subscriptions":[{"id":"one","url":"https://example.test/one"},{"id":"two","url":"https://example.test/two"}]}`
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got, err := autoRefreshSubscriptions(ctx, raw, time.Now(), func(context.Context, string) (string, error) {
+		cancel()
+		return "", context.Canceled
+	})
+	if err != nil || got != raw {
+		t.Fatalf("cancelled refresh changed state: %s %v", got, err)
+	}
+}
+
 func TestSubscriptionCardShowsUsageAndPersistsFailedAttempt(t *testing.T) {
 	const server = "vless://test-user@regular.example:443?security=tls#Regular"
 	raw, err := AddClientSubscription("", server, false)
@@ -88,7 +101,7 @@ func TestSubscriptionCardShowsUsageAndPersistsFailedAttempt(t *testing.T) {
 	state.Subscriptions[0].RefreshedAt = now.Unix()
 	state.Subscriptions[0].Snapshot.UserInfo = "upload=2; download=3; total=10; expire=1893456000"
 	updated, err := attemptClientSubscriptionRefresh(state, 0, now, func(string) (string, error) {
-		return "", errors.New("connection failed")
+		return "", errors.New("сервер подписки ответил HTTP 403")
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -102,13 +115,24 @@ func TestSubscriptionCardShowsUsageAndPersistsFailedAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := got.Subscriptions[0]
-	if !item.RefreshFailed || item.RefreshedAt != now.Unix() || item.AttemptedAt != now.Unix() ||
+	if !item.RefreshFailed || item.RefreshIssue != "Сервер подписки ответил HTTP 403." ||
+		item.RefreshedAt != now.Unix() || item.AttemptedAt != now.Unix() ||
 		item.UsedBytes == nil || *item.UsedBytes != 5 || item.LimitBytes == nil || *item.LimitBytes != 10 ||
 		item.ExpiresAt == nil || *item.ExpiresAt != 1893456000 || item.Servers[0].ID != old.Snapshot.Servers[0].ID {
 		t.Fatalf("incorrect subscription summary: %+v", item)
 	}
 	if strings.Contains(view, "private-token") || strings.Contains(view, "test-user") {
 		t.Fatal("subscription details exposed credentials")
+	}
+	restored, err := decodeClientState(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	success, err := attemptClientSubscriptionRefresh(restored, 0, now.Add(time.Minute), func(string) (string, error) {
+		return ImportSubscription([]byte(server))
+	})
+	if err != nil || strings.Contains(success, "refreshIssue") || strings.Contains(success, "refreshFailed") {
+		t.Fatalf("successful retry did not clear the error: %v", err)
 	}
 }
 

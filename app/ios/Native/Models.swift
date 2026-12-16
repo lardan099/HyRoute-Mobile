@@ -155,6 +155,7 @@ struct Subscription: Decodable, Identifiable {
   let refreshedAt: Int64?
   let attemptedAt: Int64?
   let refreshFailed: Bool?
+  let refreshIssue: String?
 
   var name: String {
     guard let title, !title.isEmpty else { return "Импортированные серверы" }

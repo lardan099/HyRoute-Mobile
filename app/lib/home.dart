@@ -1097,9 +1097,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
-  String? _refreshError(Subscription item) =>
-      _refreshErrors[item.id] ??
-      (item.refreshFailed ? 'Обновление не удалось. Список сохранён.' : null);
+  String? _refreshError(Subscription item) {
+    if (_refreshingSubscription == item.id) return null;
+    final error = _refreshErrors[item.id];
+    if (error != null || !item.refreshFailed) return error;
+    final issue = item.refreshIssue ?? 'Обновление не удалось.';
+    return '$issue Список сохранён.';
+  }
 
   Widget _inlineError(String message) => Semantics(
     liveRegion: true,
