@@ -183,10 +183,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       restartChainEngine()
       return
     }
-    if result == "healthy", reasserting {
+    if result == "healthy" || result == "idle", reasserting {
       reasserting = false
       chainRecovery = ChainRecoveryPolicy()
-      HyRouteRecordVPNEvent(journalPath, "vpn_chain_recovered")
+      if result == "healthy" { HyRouteRecordVPNEvent(journalPath, "vpn_chain_recovered") }
     }
     scheduleChainCheck(after: result == "failed" || result == "restart" || reasserting ? 5 : 12)
   }

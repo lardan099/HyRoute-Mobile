@@ -25,6 +25,10 @@ type chainActivity struct {
 	responses   *atomic.Uint64
 }
 
+func (a *chainActivity) recent(now time.Time) bool {
+	return a.active > 0 || now.Sub(a.lastUsed) < chainRecentTraffic
+}
+
 type chainHealth struct {
 	mu              sync.Mutex
 	tags            map[string]*chainActivity
@@ -82,15 +86,18 @@ func (h *chainHealth) restart() {
 func (h *chainHealth) next() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := time.Now()
 	if h.current != "" {
-		return h.current
+		if h.tags[h.current].recent(now) {
+			return h.current
+		}
+		// A failed route may have been abandoned after a profile change.
+		h.current, h.failures, h.failedResponses = "", 0, 0
 	}
 	var chosen string
 	var lastChecked time.Time
-	now := time.Now()
 	for tag, activity := range h.tags {
-		if (activity.active > 0 || now.Sub(activity.lastUsed) < chainRecentTraffic) &&
-			(chosen == "" || activity.lastChecked.Before(lastChecked)) {
+		if activity.recent(now) && (chosen == "" || activity.lastChecked.Before(lastChecked)) {
 			chosen, lastChecked = tag, activity.lastChecked
 		}
 	}
@@ -109,11 +116,13 @@ func (h *chainHealth) result(tag string, reachable bool, before uint64) string {
 	activity := h.tags[tag]
 	activity.lastChecked = time.Now()
 	responses := activity.responses.Load()
-	if reachable || responses != before {
+	// A real response between checks proves the route works even when both
+	// health endpoints time out during the next check.
+	if reachable || responses != before || (h.current == tag && responses != h.failedResponses) {
 		h.current, h.failures = "", 0
 		return "healthy"
 	}
-	if h.current != tag || responses != h.failedResponses {
+	if h.current != tag {
 		h.failures = 0
 	}
 	h.current = tag

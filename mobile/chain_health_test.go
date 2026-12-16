@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,5 +51,39 @@ func TestChainHealthSkipsExpiredTrafficAndCancelledSession(t *testing.T) {
 	session := &VPNSession{ctx: ctx, health: health}
 	if got := session.CheckChains(); got != "idle" {
 		t.Fatalf("cancelled session returned %q", got)
+	}
+}
+
+func TestChainHealthReleasesFailedRouteAfterTrafficExpires(t *testing.T) {
+	health := &chainHealth{tags: map[string]*chainActivity{
+		"old":  {responses: new(atomic.Uint64)},
+		"live": {responses: new(atomic.Uint64)},
+	}}
+	finish, _ := health.use("old")
+	health.result("old", false, 0)
+	health.result("old", false, 0)
+	health.restart()
+	finish()
+	health.tags["old"].lastUsed = time.Now().Add(-2 * chainRecentTraffic)
+	stop, _ := health.use("live")
+	defer stop()
+	if got := health.next(); got != "live" {
+		t.Fatalf("expired retry starved the active route: %q", got)
+	}
+	if health.current != "" || health.failures != 0 {
+		t.Fatal("expired retry retained its failure streak")
+	}
+}
+
+func TestChainHealthRecognizesTrafficBetweenFailedChecks(t *testing.T) {
+	health := &chainHealth{tags: map[string]*chainActivity{
+		"chain": {responses: new(atomic.Uint64)},
+	}}
+	finish, responses := health.use("chain")
+	defer finish()
+	health.result("chain", false, 0)
+	responses.Add(1)
+	if got := health.result("chain", false, responses.Load()); got != "healthy" {
+		t.Fatalf("response between probes left the chain in recovery: %s", got)
 	}
 }
