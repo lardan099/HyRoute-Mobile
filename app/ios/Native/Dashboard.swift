@@ -234,7 +234,7 @@ private struct DashboardSubscription: View {
             .padding(.horizontal, 15).padding(.vertical, 8)
         }
         if measurements.failedSubscription == item.id {
-          Text("Не удалось выполнить замер").font(.subheadline).foregroundStyle(HyStyle.failure)
+          Text(measurements.failureMessage).font(.subheadline).foregroundStyle(HyStyle.failure)
             .padding(.horizontal, 15).padding(.vertical, 8)
         }
         if item.hasMetadata {

@@ -491,7 +491,7 @@ struct SubscriptionPage: View {
           .accessibilityIdentifier("subscription-refresh-error")
       }
       if measurements.failedSubscription == id {
-        Text("Не удалось выполнить замер").font(.subheadline).foregroundStyle(HyStyle.failure)
+        Text(measurements.failureMessage).font(.subheadline).foregroundStyle(HyStyle.failure)
           .accessibilityIdentifier("subscription-probe-error")
       }
     }

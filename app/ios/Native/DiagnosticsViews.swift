@@ -46,11 +46,13 @@ final class SubscriptionMeasurements: ObservableObject {
     let scope: String
     let target: String
     let previousResults: [String: [ProbeSnapshot.Row]]
+    let hadTargetResults: Bool
   }
 
   @Published private(set) var request: Request?
   @Published private(set) var results: [String: [ProbeSnapshot.Row]] = [:]
   @Published private(set) var failedSubscription: String?
+  private(set) var failureMessage = ""
 
   func start(_ subscription: Subscription, profile: VPNProfile? = nil) {
     guard request == nil else { return }
@@ -59,7 +61,8 @@ final class SubscriptionMeasurements: ObservableObject {
     let targets = Set(profile.map { [$0.id] } ?? subscription.servers.map(\.id))
     results = results.filter { !targets.contains($0.key) }
     request = Request(subscriptionID: subscription.id, scope: profile == nil ? "subscription" : "profile",
-                      target: profile?.id ?? subscription.id, previousResults: previous)
+                      target: profile?.id ?? subscription.id, previousResults: previous,
+                      hadTargetResults: !targets.isDisjoint(with: previous.keys))
   }
 
   func cancel() {
@@ -98,6 +101,13 @@ final class SubscriptionMeasurements: ObservableObject {
     } catch {
       if !Task.isCancelled && request?.token == task.token {
         cancel()
+        failureMessage = "Не удалось выполнить замер."
+        if client.vpnStatus == .connected {
+          failureMessage += " " + VPNStorage.providerHint
+        }
+        if task.hadTargetResults {
+          failureMessage += " В списке могут быть предыдущие результаты."
+        }
         failedSubscription = task.subscriptionID
       }
     }

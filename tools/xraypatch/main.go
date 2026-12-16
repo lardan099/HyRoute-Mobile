@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	modulePath = "github.com/xtls/xray-core"
-	version    = "v1.260327.1-0.20261031132019-a4a3dff5b20c"
-	connSHA256 = "d14c8699bc3c749ee0d186faebc0c8ae1fe56813854bfefc2c4d777fb6258c72"
+	modulePath   = "github.com/xtls/xray-core"
+	version      = "v1.260327.1-0.20261031132019-a4a3dff5b20c"
+	connSHA256   = "d14c8699bc3c749ee0d186faebc0c8ae1fe56813854bfefc2c4d777fb6258c72"
+	visionSHA256 = "2fbb0ccef9d4a6d81139976494289b349c26e8468076a491d5f80481136a2b84"
 )
 
 func main() {
@@ -94,5 +95,40 @@ func prepareModule(outputDir string) (string, error) {
 	if err := os.WriteFile(filepath.Join(moduleDir, connPath), source, 0644); err != nil {
 		return "", err
 	}
+	if err := patchVision(filepath.Join(moduleDir, "proxy", "proxy.go")); err != nil {
+		return "", err
+	}
 	return moduleDir, nil
+}
+
+// Vision inspects packets from both directions using the same TLS detector.
+// Serialize detection and the padding decisions based on it per connection.
+// Neither the socket read nor the downstream write may run under this lock.
+func patchVision(path string) error {
+	source, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(source)); got != visionSHA256 {
+		return fmt.Errorf("unexpected Xray proxy.go checksum %s", got)
+	}
+	for _, change := range [][2]string{
+		{"\t\"strconv\"\n", "\t\"strconv\"\n\t\"sync\"\n"},
+		{"type TrafficState struct {\n", "type TrafficState struct {\n\tfilterMu sync.Mutex\n"},
+		{"\tif *withinPaddingBuffers || w.trafficState.NumberOfPacketToFilter > 0 {",
+			"\tw.trafficState.filterMu.Lock()\n\tif *withinPaddingBuffers || w.trafficState.NumberOfPacketToFilter > 0 {"},
+		{"\t\tXtlsFilterTls(buffer, w.trafficState, w.ctx)\n\t}",
+			"\t\tXtlsFilterTls(buffer, w.trafficState, w.ctx)\n\t}\n\tw.trafficState.filterMu.Unlock()"},
+		{"\tif w.trafficState.NumberOfPacketToFilter > 0 {\n\t\tXtlsFilterTls(mb,",
+			"\tw.trafficState.filterMu.Lock()\n\tif w.trafficState.NumberOfPacketToFilter > 0 {\n\t\tXtlsFilterTls(mb,"},
+		{"\tif err := w.Writer.WriteMultiBuffer(mb); err != nil {",
+			"\tw.trafficState.filterMu.Unlock()\n\tif err := w.Writer.WriteMultiBuffer(mb); err != nil {"},
+	} {
+		before := []byte(change[0])
+		if bytes.Count(source, before) != 1 {
+			return errors.New("Xray Vision patch context must match exactly once")
+		}
+		source = bytes.Replace(source, before, []byte(change[1]), 1)
+	}
+	return os.WriteFile(path, source, 0644)
 }
