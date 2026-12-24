@@ -1,0 +1,163 @@
+{
+  "ipa_sha256": "5c70fdb6d33876468bdaa0b48860b078ab25ac9ad3487f454b7edeace9f74d7c",
+  "images": {
+    "Intents": {
+      "function_starts": 6238,
+      "function_starts_outside_protected": 0,
+      "protected": [
+        "0x4000",
+        "0x2c8000"
+      ],
+      "instruction_sections": {
+        "__TEXT/__objc_stubs": {
+          "outside_protected": 0,
+          "size": 52160
+        },
+        "__TEXT/__stubs": {
+          "outside_protected": 0,
+          "size": 4464
+        },
+        "__TEXT/__text": {
+          "outside_protected": 0,
+          "size": 1945756
+        }
+      }
+    },
+    "PacketTunnel": {
+      "function_starts": 29355,
+      "function_starts_outside_protected": 0,
+      "protected": [
+        "0x4000",
+        "0x878000"
+      ],
+      "instruction_sections": {
+        "__TEXT/__objc_stubs": {
+          "outside_protected": 0,
+          "size": 232608
+        },
+        "__TEXT/__stubs": {
+          "outside_protected": 0,
+          "size": 8232
+        },
+        "__TEXT/__text": {
+          "outside_protected": 0,
+          "size": 6501160
+        }
+      }
+    },
+    "Shadowrocket": {
+      "function_starts": 21686,
+      "function_starts_outside_protected": 0,
+      "protected": [
+        "0x4000",
+        "0x704000"
+      ],
+      "instruction_sections": {
+        "__TEXT/__objc_stubs": {
+          "outside_protected": 0,
+          "size": 209824
+        },
+        "__TEXT/__stubs": {
+          "outside_protected": 0,
+          "size": 8520
+        },
+        "__TEXT/__text": {
+          "outside_protected": 0,
+          "size": 5246672
+        }
+      }
+    },
+    "Shortcuts": {
+      "function_starts": 305,
+      "function_starts_outside_protected": 0,
+      "protected": [
+        "0x4000",
+        "0x14000"
+      ],
+      "instruction_sections": {
+        "__TEXT/__objc_stubs": {
+          "outside_protected": 0,
+          "size": 704
+        },
+        "__TEXT/__stubs": {
+          "outside_protected": 0,
+          "size": 2016
+        },
+        "__TEXT/__text": {
+          "outside_protected": 0,
+          "size": 35244
+        }
+      }
+    },
+    "Today": {
+      "function_starts": 2902,
+      "function_starts_outside_protected": 0,
+      "protected": [
+        "0x4000",
+        "0xb0000"
+      ],
+      "instruction_sections": {
+        "__TEXT/__objc_stubs": {
+          "outside_protected": 0,
+          "size": 51712
+        },
+        "__TEXT/__stubs": {
+          "outside_protected": 0,
+          "size": 2976
+        },
+        "__TEXT/__text": {
+          "outside_protected": 0,
+          "size": 475804
+        }
+      }
+    },
+    "WidgetExtension": {
+      "function_starts": 1103,
+      "function_starts_outside_protected": 0,
+      "protected": [
+        "0x4000",
+        "0x40000"
+      ],
+      "instruction_sections": {
+        "__TEXT/__objc_stubs": {
+          "outside_protected": 0,
+          "size": 1984
+        },
+        "__TEXT/__stubs": {
+          "outside_protected": 0,
+          "size": 4992
+        },
+        "__TEXT/__text": {
+          "outside_protected": 0,
+          "size": 174868
+        }
+      }
+    }
+  },
+  "runtime_js_sha256": "2732bb1cd60936e7a7774dace1125ead919c50d3d7da1f11c85439befe9f543e",
+  "rea_version": "6.8.0",
+  "evidence_id": "ev_6904e36f28172305b4a63716ca8c03cb329b12b544f1017ad84931cb8cc48c30",
+  "statistics": {
+    "relevant_files": 1,
+    "nested_asar_containers": 0,
+    "text_bytes_read": 16715,
+    "invalid_utf8_files": 0,
+    "parsed_javascript_files": 1,
+    "skipped_javascript_files": 0,
+    "visited_ast_nodes": 2603,
+    "findings": 1,
+    "modules": 0,
+    "parse_failures": 0
+  },
+  "graph": {
+    "nodes": 1867,
+    "relations": 2048,
+    "unknowns": 578
+  },
+  "selected_function_nodes_by_line": {
+    "16": "jsrg_node_387a51f58d9276b40a244a8ee4eb1183cf454c28a5f9c6821167765b0f99c2c8",
+    "403": "jsrg_node_6ab9a7e0a5dbd306a9243ea7f43b44d486ebca43d117d02585161568efbe8357",
+    "5": "jsrg_node_a29fe74b803769bbe933bf24d5018165691869b4e0dc5d174acc2cb59eb0711d",
+    "59": "jsrg_node_fedbc1a30ca8e83efd290fb51fbe218f23424e676a0afa4a6149fb87adc692a8"
+  }
+}
