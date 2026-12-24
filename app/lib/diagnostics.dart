@@ -22,11 +22,27 @@ Future<void> pollProbe(
   }
 }
 
+String? probeUDPLabel(Map<String, dynamic> row) => switch (row['udpStatus']) {
+  'ok' => "${row['udpMs']} мс",
+  'dns_error' => 'Есть ответ, ошибка DNS',
+  'timeout' => 'Нет ответа',
+  'skipped' => 'Проверка пропущена',
+  null => null,
+  _ => 'Ошибка передачи',
+};
+
 String probeRowLabel(Map<String, dynamic> row) => switch (row['status']) {
   'ok' => '${row['ms']} мс',
   'running' => 'Проверка…',
   'pending' => 'В очереди',
   'timeout' => 'Тайм-аут',
+  'quic_timeout' => 'QUIC не ответил',
+  'unreachable' => 'Сеть недоступна',
+  'denied' => 'Доступ к сети запрещён',
+  'mtu' => 'Пакет больше MTU',
+  'certificate' => 'Ошибка сертификата',
+  'auth' => 'Сервер отклонил вход',
+  'tls' => 'Ошибка TLS',
   'dns' => 'Ошибка DNS',
   'configuration' => 'Ошибка профиля',
   'response' => 'Ответ не 204',

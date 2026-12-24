@@ -11,6 +11,21 @@ struct ProbeSnapshot: Decodable {
     let host: String?
     let status: String
     let ms: Int?
+    var family: String?
+    var attempts: Int?
+    var udpStatus: String?
+    var udpMs: Int?
+
+    var udpLabel: String? {
+      switch udpStatus {
+      case "ok": return "\(udpMs ?? 0) мс"
+      case "dns_error": return "Есть ответ, ошибка DNS"
+      case "timeout": return "Нет ответа"
+      case "skipped": return "Проверка пропущена"
+      case nil: return nil
+      default: return "Ошибка передачи"
+      }
+    }
 
     var label: String {
       switch status {
@@ -18,6 +33,13 @@ struct ProbeSnapshot: Decodable {
       case "pending": return "В очереди"
       case "running": return "Проверка…"
       case "timeout": return "Тайм-аут"
+      case "quic_timeout": return "QUIC не ответил"
+      case "unreachable": return "Сеть недоступна"
+      case "denied": return "Доступ к сети запрещён"
+      case "mtu": return "Пакет больше MTU"
+      case "certificate": return "Ошибка сертификата"
+      case "auth": return "Сервер отклонил вход"
+      case "tls": return "Ошибка TLS"
       case "dns": return "Ошибка DNS"
       case "configuration": return "Ошибка профиля"
       case "response": return "Ответ не 204"
@@ -46,20 +68,24 @@ final class SubscriptionMeasurements: ObservableObject {
     let scope: String
     let target: String
     let previousResults: [String: [ProbeSnapshot.Row]]
+    let hadTargetResults: Bool
   }
 
   @Published private(set) var request: Request?
   @Published private(set) var results: [String: [ProbeSnapshot.Row]] = [:]
   @Published private(set) var failedSubscription: String?
+  private(set) var failureMessage = ""
 
-  func start(_ subscription: Subscription, profile: VPNProfile? = nil) {
+  func start(_ subscription: Subscription, profile: VPNProfile? = nil, diagnostic: Bool = false) {
     guard request == nil else { return }
     failedSubscription = nil
     let previous = results
     let targets = Set(profile.map { [$0.id] } ?? subscription.servers.map(\.id))
     results = results.filter { !targets.contains($0.key) }
-    request = Request(subscriptionID: subscription.id, scope: profile == nil ? "subscription" : "profile",
-                      target: profile?.id ?? subscription.id, previousResults: previous)
+    let scope = profile == nil ? "subscription" : (diagnostic ? "diagnostic" : "profile")
+    request = Request(subscriptionID: subscription.id, scope: scope,
+                      target: profile?.id ?? subscription.id, previousResults: previous,
+                      hadTargetResults: !targets.isDisjoint(with: previous.keys))
   }
 
   func cancel() {
@@ -98,6 +124,13 @@ final class SubscriptionMeasurements: ObservableObject {
     } catch {
       if !Task.isCancelled && request?.token == task.token {
         cancel()
+        failureMessage = "Не удалось выполнить замер."
+        if client.vpnStatus == .connected {
+          failureMessage += " " + VPNStorage.providerHint
+        }
+        if task.hadTargetResults {
+          failureMessage += " В списке могут быть предыдущие результаты."
+        }
         failedSubscription = task.subscriptionID
       }
     }
@@ -152,7 +185,10 @@ final class ProbeHandle {
 
   func cancel() async {
     if let session {
-      _ = try? await send(ProbeCommand(action: .cancel, token: token), to: session)
+      // The parent task may already be cancelled. Cleanup needs no reply.
+      if let message = try? JSONEncoder().encode(ProbeCommand(action: .cancel, token: token)) {
+        try? session.sendProviderMessage(message, responseHandler: nil)
+      }
     } else if let localProbe {
       HyRouteCancelProbe(localProbe)
       self.localProbe = nil
@@ -167,15 +203,8 @@ final class ProbeHandle {
 
 extension NETunnelProviderSession {
   func hyRouteMessage(_ message: Data) async throws -> Data {
-    return try await withCheckedThrowingContinuation { continuation in
-      do {
-        try sendProviderMessage(message) { response in
-          if let response { continuation.resume(returning: response) }
-          else { continuation.resume(throwing: ProbeError.unavailable) }
-        }
-      } catch {
-        continuation.resume(throwing: error)
-      }
+    try await ProviderReply.receive { reply in
+      try sendProviderMessage(message, responseHandler: reply)
     }
   }
 }
@@ -185,12 +214,18 @@ struct VPNJournalPage: View {
   @State private var events: [VPNJournalEvent] = []
   @State private var loading = true
   @State private var failed = false
+  @State private var providerFailed = false
+  @State private var reading = false
 
   var body: some View {
     let calendar = Calendar.autoupdatingCurrent
     let days = Dictionary(grouping: events) { calendar.startOfDay(for: $0.date) }
     return List {
       if loading { ProgressView("Читаем журнал") }
+      if providerFailed {
+        Text("Журнал расширения недоступен. " + VPNStorage.providerHint + " Потяните вниз, чтобы повторить запрос.")
+          .foregroundStyle(HyStyle.failure).listRowBackground(HyStyle.surface)
+      }
       if failed || (!loading && events.isEmpty) {
         Label(failed ? "Не удалось прочитать журнал" : "Событий пока нет",
               systemImage: failed ? "exclamationmark.circle" : "clock")
@@ -218,8 +253,13 @@ struct VPNJournalPage: View {
     .navigationBarTitleDisplayMode(.inline)
     .refreshable { await load() }
     .task {
+      var previous: NEVPNStatus?
       while !Task.isCancelled {
-        await load()
+        let current = client.vpnStatus
+        if previous != current || (!providerFailed && (current == .connected || current == .reasserting)) {
+          await load()
+          previous = current
+        }
         do { try await Task.sleep(for: .seconds(1)) } catch { return }
       }
     }
@@ -233,10 +273,17 @@ struct VPNJournalPage: View {
   }
 
   private func load() async {
+    guard !reading else { return }
+    reading = true
+    defer { reading = false }
     do {
-      events = try await client.journal()
+      let result = try await client.journal()
+      guard !Task.isCancelled else { return }
+      events = result.events
+      providerFailed = result.providerFailed
       failed = false
     } catch {
+      guard !Task.isCancelled else { return }
       failed = true
     }
     loading = false
@@ -275,7 +322,7 @@ struct TrafficJournalPage: View {
   @State private var onlyErrors = false
   @State private var writing = false
   @State private var issue: String?
-  @State private var readFailed = false
+  @State private var readIssue: String?
   @State private var confirmingClear = false
 
   private var visible: [TrafficEvent] {
@@ -302,9 +349,7 @@ struct TrafficJournalPage: View {
           Text("Адреса хранятся в памяти VPN. После остановки доступны записи, которые уже открыло приложение.")
             .font(.footnote).foregroundStyle(HyStyle.muted)
           if let issue { Text(issue).font(.footnote).foregroundStyle(HyStyle.failure) }
-          if readFailed {
-            Text("VPN не ответил на запрос журнала.").font(.footnote).foregroundStyle(HyStyle.failure)
-          }
+          if let readIssue { Text(readIssue).font(.footnote).foregroundStyle(HyStyle.failure) }
         }
         .padding(.vertical, 4)
         Button { onlyErrors.toggle() } label: {
@@ -348,13 +393,25 @@ struct TrafficJournalPage: View {
     .searchable(text: $search, prompt: "Адрес, профиль или номер")
     .scrollDismissesKeyboard(.interactively)
     .task(id: client.vpnStatus) {
+      readIssue = nil
       guard client.vpnStatus == .connected else { return }
+      var failures = 0
       while !Task.isCancelled {
         if !writing {
-          do { try await client.refreshTrafficLog(); readFailed = false }
-          catch { if !Task.isCancelled { readFailed = true } }
+          do {
+            try await client.refreshTrafficLog()
+            failures = 0
+            if !Task.isCancelled { readIssue = nil }
+          } catch {
+            failures += 1
+            if !Task.isCancelled {
+              readIssue = error is DecodingError || error is TrafficJournalTransfer.InvalidResponse
+                ? "Не удалось прочитать ответ журнала VPN."
+                : "VPN не ответил на запрос журнала. " + VPNStorage.providerHint
+            }
+          }
         }
-        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        do { try await Task.sleep(for: .seconds(failures >= 3 ? 15 : 2)) } catch { return }
       }
     }
     .toolbar {
@@ -390,6 +447,7 @@ struct TrafficJournalPage: View {
     if !client.trafficEvents.isEmpty { return "Под фильтр ничего не попало." }
     if !client.trafficLogging { return "Включите запись подключений." }
     if client.vpnStatus != .connected { return "Подключите VPN, чтобы увидеть события." }
+    if readIssue != nil { return "События журнала пока недоступны." }
     return "Откройте сайт или приложение. Здесь появится его маршрут."
   }
 
@@ -398,6 +456,10 @@ struct TrafficJournalPage: View {
     writing = true
     defer { writing = false }
     do { try await operation(); issue = nil }
-    catch { issue = "Не удалось изменить журнал. Повторите после подключения VPN." }
+    catch {
+      issue = client.vpnStatus == .connected
+        ? "Не удалось изменить журнал. " + VPNStorage.providerHint
+        : "Не удалось изменить журнал. Повторите после подключения VPN."
+    }
   }
 }

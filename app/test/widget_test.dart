@@ -11,6 +11,7 @@ class _TestCore implements ClientCore {
   String? configuration;
   String? input;
   bool rejectSave = false;
+  bool failImport = false;
   var state = const ClientState();
 
   @override
@@ -58,6 +59,7 @@ class _TestCore implements ClientCore {
   @override
   Future<ClientState> importSubscription(String input) async {
     this.input = input;
+    if (failImport) throw PlatformException(code: "invalid");
     const subscription = Subscription(
       id: 'test',
       canRefresh: true,
@@ -116,12 +118,28 @@ class _DiagnosticsTestCore extends _TestCore
         'host': 'vpn.example',
         'status': 'ok',
         'ms': 42,
+        if (scope == 'diagnostic') ...{
+          'udpStatus': 'timeout',
+          'family': 'IPv4',
+          'attempts': 2,
+        },
       },
     ]);
   }
 
   @override
   Future<void> cancelProbe() async {}
+}
+
+class _LiveTestCore extends _InlineDiagnosticsTestCore
+    implements LiveServerControl {
+  final applied = <String?>[];
+
+  @override
+  Future<bool> switchVPNServer() async {
+    applied.add(state.settings.selected);
+    return state.settings.selected == 'two';
+  }
 }
 
 class _InlineDiagnosticsTestCore extends _DiagnosticsTestCore {
@@ -229,7 +247,12 @@ Future<_TestCore> _openApp(WidgetTester tester, {_TestCore? core}) async {
 }
 
 Future<void> _tap(WidgetTester tester, String label) async {
-  await tester.tap(find.text(label));
+  final matches = find.text(label);
+  final tab = find.descendant(
+    of: find.byType(NavigationBar),
+    matching: matches,
+  );
+  await tester.tap(tab.evaluate().isEmpty ? matches : tab);
   await tester.pumpAndSettle();
 }
 
@@ -239,7 +262,13 @@ Future<void> _importTestSubscription(WidgetTester tester) async {
 }
 
 Future<void> _submitTestSubscription(WidgetTester tester) async {
-  await _tap(tester, 'Добавить подписку');
+  final add = find.byTooltip('Добавить подписку');
+  if (add.evaluate().isEmpty) {
+    await _tap(tester, 'Добавить подписку');
+  } else {
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+  }
   await tester.enterText(
     find.byType(TextField),
     'https://example.org/subscribe',
@@ -294,6 +323,7 @@ void main() {
           groups: const [],
           servers: const [
             Server(id: 'first', name: 'Основной', protocol: 'VLESS'),
+            Server(id: 'second', name: 'Второй', protocol: 'VLESS'),
           ],
           save: (_, group) async {
             saved = group;
@@ -307,10 +337,28 @@ void main() {
     await tester.enterText(find.byType(TextField), 'Моя группа');
     await tester.tap(find.text('Основной'));
     await tester.pumpAndSettle();
+    expect(find.text('Порог переключения'), findsNothing);
+    await tester.tap(find.text('Второй'));
+    await tester.pumpAndSettle();
+    final threshold = find.widgetWithText(TextField, 'Порог переключения');
+    await tester.ensureVisible(threshold);
+    expect(tester.widget<TextField>(threshold).controller!.text, '50');
+    await tester.enterText(threshold, '9');
+    await tester.pumpAndSettle();
+    expect(find.text('Введите от 10 до 1000 мс.'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Сохранить'))
+          .onPressed,
+      isNull,
+    );
+    await tester.enterText(threshold, '120');
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Сохранить'));
     await tester.tap(find.text('Сохранить'));
     await tester.pumpAndSettle();
-    expect(saved?.primary, ['first']);
+    expect(saved?.primary, ['first', 'second']);
+    expect(saved?.toJson()['toleranceMs'], 120);
     expect(saved?.reserve, isEmpty);
     expect(find.text('Моя группа'), findsOneWidget);
   });
@@ -428,6 +476,7 @@ void main() {
             refreshedAt: 1795400000,
             attemptedAt: 1795400100,
             refreshFailed: true,
+            refreshIssue: 'Сервер подписки ответил HTTP 403.',
             servers: [
               Server(id: 'demo', name: 'Рабочий сервер', protocol: 'VLESS'),
             ],
@@ -438,7 +487,7 @@ void main() {
     await _tap(tester, 'Подписки');
     await _tap(tester, 'Подписка с лимитом');
     expect(find.text('1 ГиБ из 10 ГиБ'), findsOneWidget);
-    expect(find.textContaining('Обновление не удалось'), findsOneWidget);
+    expect(find.textContaining('HTTP 403. Список сохранён.'), findsOneWidget);
     expect(find.text('Рабочий сервер'), findsOneWidget);
   });
 
@@ -487,15 +536,19 @@ void main() {
     expect(find.text('00:00:01  VPN отключён'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
-    await tester.pageBack();
-    await tester.pumpAndSettle();
 
     await _importTestSubscription(tester);
     await _tap(tester, 'Тестовая подписка');
     await _tap(tester, 'Обновить подписку');
     await _tap(tester, 'Финляндия');
     await _tap(tester, 'Проверить всю подписку');
-    expect(find.text('VLESS · 42 мс'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('subscription-server-fi')),
+        matching: find.text('42 мс'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Задержка серверов'), findsNothing);
 
     await tester.tap(find.byTooltip('Проверить узлы группы'));
@@ -504,7 +557,13 @@ void main() {
     expect(find.text('Задержка серверов'), findsNothing);
     await tester.tap(find.byTooltip('Проверить задержку').first);
     await tester.pumpAndSettle();
-    expect(find.text('Hysteria 2 · 42 мс'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('subscription-server-nl')),
+        matching: find.text('42 мс'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Задержка серверов'), findsNothing);
     expect(core.probes, [
       ('subscription', 'test'),
@@ -795,7 +854,10 @@ void main() {
         tester.getTopLeft(first).dy,
         lessThan(tester.getTopLeft(second).dy),
       );
-      await _tap(tester, 'Сначала быстрые');
+      await tester.ensureVisible(find.byTooltip('Сначала быстрые'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Сначала быстрые'));
+      await tester.pumpAndSettle();
       expect(
         tester.getTopLeft(second).dy,
         lessThan(tester.getTopLeft(first).dy),
@@ -808,6 +870,62 @@ void main() {
       expect(tester.getTopLeft(button), buttonPosition);
       expect(button.hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'shows Gecko, flag and separate details without changing selection',
+    (tester) async {
+      final server = Server.fromJson({
+        'id': 'nl',
+        'name': '🇳🇱 Нидерланды | Тест',
+        'host': 'nl.example.test',
+        'transportLabel': 'HYSTERIA2 / GECKO / UDP',
+      });
+      final core = _DiagnosticsTestCore()
+        ..state = ClientState(
+          subscriptions: [
+            Subscription(
+              id: 'test',
+              title: 'Рабочие',
+              servers: [
+                const Server(id: 'fi', name: 'Финляндия', protocol: 'VLESS'),
+                server,
+              ],
+            ),
+          ],
+          settings: const ClientSettings(selected: 'fi'),
+        );
+      await _openApp(tester, core: core);
+      expect(find.text('🇳🇱'), findsOneWidget);
+      expect(find.text('Нидерланды | Тест'), findsOneWidget);
+      expect(find.text('HYSTERIA2 / GECKO / UDP'), findsOneWidget);
+      await tester.tap(find.byTooltip('Сведения о сервере').last);
+      await tester.pumpAndSettle();
+      expect(find.text('nl.example.test'), findsOneWidget);
+      await _tap(tester, 'Проверить задержку');
+      expect(core.probes, [('profile', 'nl')]);
+      expect(core.state.settings.selected, 'fi');
+      expect(find.text('42 мс'), findsOneWidget);
+      await tester.tap(find.byTooltip('Сведения о сервере').last);
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Проверить HTTPS и UDP');
+      expect(core.probes.last, ('diagnostic', 'nl'));
+      expect(find.text('HTTPS · 42 мс'), findsOneWidget);
+      expect(find.text('UDP · DNS · Нет ответа'), findsOneWidget);
+      expect(find.text('IPv4 · вторая попытка'), findsOneWidget);
+      expect(core.state.settings.selected, 'fi');
+      Navigator.of(tester.element(find.text('Проверить HTTPS и UDP'))).pop();
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Подписки');
+      await tester.enterText(
+        find.byKey(const ValueKey('subscription-search')),
+        'gecko',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Нидерланды | Тест'), findsOneWidget);
+      expect(find.text('Финляндия'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -845,6 +963,67 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets(
+    'keeps an invalid import visible above the keyboard on compact screens',
+    (tester) async {
+      await _openApp(tester, core: _TestCore()..failImport = true);
+      tester.view.physicalSize = const Size(320, 650);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      addTearDown(tester.view.resetViewInsets);
+
+      await _tap(tester, 'Добавить подписку');
+      final input = find.byType(TextField);
+      await tester.enterText(input, 'invalid-subscription');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Импортировать');
+
+      expect(
+        tester.widget<TextField>(input).controller!.text,
+        'invalid-subscription',
+      );
+      expect(find.text('Импортировать').hitTestable(), findsOneWidget);
+      expect(
+        find.textContaining('Импорт не удался').hitTestable(),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('keeps the VPN up and offers reconnect only on refusal', (
+    tester,
+  ) async {
+    final core = _LiveTestCore()
+      ..state = const ClientState(
+        settings: ClientSettings(selected: 'one'),
+        subscriptions: [
+          Subscription(
+            id: 'work',
+            title: 'Рабочая подписка',
+            servers: [
+              Server(id: 'one', name: 'Первый', protocol: 'VLESS'),
+              Server(id: 'two', name: 'Второй', protocol: 'Hysteria 2'),
+            ],
+          ),
+        ],
+      );
+    await _openApp(tester, core: core);
+    await _tap(tester, 'Подключить VPN');
+    await tester.tap(find.byKey(const ValueKey('home-server-two')));
+    await tester.pumpAndSettle();
+    expect(core.applied, ['two']);
+    expect(find.text('Применить настройки'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('home-server-one')));
+    await tester.pumpAndSettle();
+    expect(core.applied, ['two', 'one']);
+    expect(find.text('Применить настройки'), findsOneWidget);
+    expect(core.stops, 0);
+    expect(core.starts, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('switches server and applies it with one reconnect action', (
     tester,
   ) async {
@@ -853,7 +1032,7 @@ void main() {
         subscriptions: [
           Subscription(
             id: 'work',
-            title: 'Серверы',
+            title: 'Рабочая подписка',
             servers: [
               Server(id: 'one', name: 'Первый', protocol: 'VLESS'),
               Server(id: 'two', name: 'Второй', protocol: 'Hysteria 2'),
@@ -866,10 +1045,10 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('home-server-two')));
     await tester.pumpAndSettle();
     expect(core.state.settings.selected, 'two');
-    await _tap(tester, 'Переподключить и применить настройки');
+    await _tap(tester, 'Применить настройки');
     expect(core.stops, 1);
     expect(core.starts, 2);
-    expect(find.text('Переподключить и применить настройки'), findsNothing);
+    expect(find.text('Применить настройки'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

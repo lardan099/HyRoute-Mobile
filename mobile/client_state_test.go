@@ -72,6 +72,19 @@ func TestAutomaticSubscriptionRefreshPreservesFailuresAndLocalInputs(t *testing.
 	}
 }
 
+func TestCancelledRefreshDoesNotMarkSubscriptionFailedOrDelayRetry(t *testing.T) {
+	const raw = `{"subscriptions":[{"id":"one","url":"https://example.test/one"},{"id":"two","url":"https://example.test/two"}]}`
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got, err := autoRefreshSubscriptions(ctx, raw, time.Now(), func(context.Context, string) (string, error) {
+		cancel()
+		return "", context.Canceled
+	})
+	if err != nil || got != raw {
+		t.Fatalf("cancelled refresh changed state: %s %v", got, err)
+	}
+}
+
 func TestSubscriptionCardShowsUsageAndPersistsFailedAttempt(t *testing.T) {
 	const server = "vless://test-user@regular.example:443?security=tls#Regular"
 	raw, err := AddClientSubscription("", server, false)
@@ -88,7 +101,7 @@ func TestSubscriptionCardShowsUsageAndPersistsFailedAttempt(t *testing.T) {
 	state.Subscriptions[0].RefreshedAt = now.Unix()
 	state.Subscriptions[0].Snapshot.UserInfo = "upload=2; download=3; total=10; expire=1893456000"
 	updated, err := attemptClientSubscriptionRefresh(state, 0, now, func(string) (string, error) {
-		return "", errors.New("connection failed")
+		return "", errors.New("сервер подписки ответил HTTP 403")
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -102,13 +115,104 @@ func TestSubscriptionCardShowsUsageAndPersistsFailedAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := got.Subscriptions[0]
-	if !item.RefreshFailed || item.RefreshedAt != now.Unix() || item.AttemptedAt != now.Unix() ||
+	if !item.RefreshFailed || item.RefreshIssue != "Сервер подписки ответил HTTP 403." ||
+		item.RefreshedAt != now.Unix() || item.AttemptedAt != now.Unix() ||
 		item.UsedBytes == nil || *item.UsedBytes != 5 || item.LimitBytes == nil || *item.LimitBytes != 10 ||
 		item.ExpiresAt == nil || *item.ExpiresAt != 1893456000 || item.Servers[0].ID != old.Snapshot.Servers[0].ID {
 		t.Fatalf("incorrect subscription summary: %+v", item)
 	}
 	if strings.Contains(view, "private-token") || strings.Contains(view, "test-user") {
 		t.Fatal("subscription details exposed credentials")
+	}
+	restored, err := decodeClientState(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	success, err := attemptClientSubscriptionRefresh(restored, 0, now.Add(time.Minute), func(string) (string, error) {
+		return ImportSubscription([]byte(server))
+	})
+	if err != nil || strings.Contains(success, "refreshIssue") || strings.Contains(success, "refreshFailed") {
+		t.Fatalf("successful retry did not clear the error: %v", err)
+	}
+}
+
+func TestRefreshKeepsAutoAndUpdatesOtherServersWhenPanelOmitsBalance(t *testing.T) {
+	raw, err := AddClientSubscription("", testXrayBalance, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := decodeClientState(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Subscriptions[0].URL = "https://example.test/one"
+	selected := state.Settings.Selected
+	now := time.Now().Truncate(time.Second)
+	const fallback = "vless://test-node@placeholder.example:443?security=tls#Автовыбор"
+	updated, err := attemptClientSubscriptionRefresh(state, 0, now, func(string) (string, error) {
+		return ImportSubscription([]byte(fallback + "\nhy2://fixture@new.example:443#New"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := decodeClientState(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := current.Subscriptions[0]
+	servers := item.Snapshot.Servers
+	if len(servers) != 2 || servers[0].ID != selected || servers[0].Balance == nil || servers[0].Missing ||
+		servers[1].Host != "new.example" || item.RefreshFailed || item.RefreshIssue == "" || current.Settings.Selected != selected {
+		t.Fatal("partial refresh lost the active balancer, hid the warning or discarded new servers")
+	}
+	view, err := ClientStateView(updated)
+	if err != nil || !strings.Contains(view, item.RefreshIssue) || strings.Contains(view, "placeholder.example") {
+		t.Fatal("partial refresh presented a fallback instead of a warning")
+	}
+	restored, err := autoRefreshSubscriptions(context.Background(), updated, now.Add(time.Hour), func(context.Context, string) (string, error) {
+		return ImportSubscription([]byte(testXrayBalance))
+	})
+	if err != nil || strings.Contains(restored, "refreshIssue") {
+		t.Fatal("full refresh did not retry and clear the warning")
+	}
+}
+
+func TestMissingBalanceDoesNotAbortOtherAutomaticUpdates(t *testing.T) {
+	raw, err := AddClientSubscription("", testXrayBalance, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = AddClientSubscription(raw, "hy2://fixture@old.example:443#Old", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := decodeClientState(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Subscriptions[0].URL = "https://example.test/one"
+	state.Subscriptions[1].URL = "https://example.test/two"
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := autoRefreshSubscriptions(context.Background(), string(data), time.Now(), func(_ context.Context, url string) (string, error) {
+		if url == state.Subscriptions[0].URL {
+			return ImportSubscription([]byte("vless://test-node@placeholder.example:443?security=tls#Автовыбор"))
+		}
+		return ImportSubscription([]byte("hy2://fixture@new.example:443#New"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := decodeClientState(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := updated.Subscriptions[0]
+	if !first.RefreshFailed || first.RefreshIssue == "" || !reflect.DeepEqual(first.Snapshot, state.Subscriptions[0].Snapshot) ||
+		updated.Subscriptions[1].Snapshot.Servers[0].Host != "new.example" {
+		t.Fatal("placeholder displaced the balancer or blocked another subscription")
 	}
 }
 

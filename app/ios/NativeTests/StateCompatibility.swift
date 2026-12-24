@@ -3,6 +3,13 @@ import Foundation
 @main
 struct StateCompatibility {
   static func main() throws {
+    let legacyGroup = Data(#"{"id":"g","name":"Group","primary":["a","b"],"reserve":""}"#.utf8)
+    var group = try JSONDecoder().decode(ServerGroup.self, from: legacyGroup)
+    precondition(group.switchThreshold == 50)
+    group.toleranceMs = 120
+    let savedGroup = try JSONEncoder().encode(group)
+    let restoredGroup = try JSONDecoder().decode(ServerGroup.self, from: savedGroup)
+    precondition(restoredGroup.switchThreshold == 120)
     let old = Data(#"""
       {
         "subscriptions":[{"id":"saved","canRefresh":true,"servers":[
@@ -21,6 +28,12 @@ struct StateCompatibility {
     precondition(state.profiles.map(\.id) == ["auto", "server"])
     precondition(state.profiles.first?.transport == "VLESS · leastPing")
     precondition(state.selected?.id == "server")
+    let gecko = try JSONDecoder().decode(VPNProfile.self, from: Data(#"""
+      {"id":"gecko","name":"🇳🇱 Нидерланды | Тест","transportLabel":"HYSTERIA2 / GECKO / UDP"}
+      """#.utf8))
+    precondition(gecko.flag == "🇳🇱" && gecko.rowTitle == "Нидерланды | Тест")
+    precondition(gecko.matches("gecko") && gecko.serverLabel == "HYSTERIA2 / GECKO / UDP")
+    precondition(state.selected?.serverLabel == "VLESS")
     let encoded = try JSONEncoder().encode(state.settings)
     let decoded = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
     let routing = decoded?["routing"] as? [String: Any]

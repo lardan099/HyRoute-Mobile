@@ -38,6 +38,7 @@ var journalMessages = map[string]string{
 	"vpn_system_error":             "Не удалось открыть или сохранить системные настройки VPN",
 	"vpn_handoff":                  "Запуск передан iOS",
 	"vpn_provider_start":           "VPN-расширение получило запрос на запуск",
+	"vpn_provider_stop":            "iOS передала расширению причину остановки",
 	"vpn_provider_missing":         "В установленном приложении отсутствует расширение Packet Tunnel",
 	"vpn_preferences_stale":        "iOS обновила настройки VPN. Повторное чтение конфигурации",
 	"vpn_start_failed":             "iOS отключила VPN во время запуска",
@@ -45,6 +46,7 @@ var journalMessages = map[string]string{
 	"vpn_cancelled":                "Запуск VPN отменён",
 	"vpn_disconnect":               "iOS отключила активный VPN",
 	"vpn_ios_error":                "Последняя ошибка VPN от iOS",
+	"vpn_ios_plugin_failed":        "VPN-расширение iOS неожиданно завершилось",
 	"vpn_extension_retry":          "iOS сообщила о сбое расширения. Повторный запуск VPN",
 	"vpn_options_missing":          "iOS не передала настройки VPN-расширению",
 	"vpn_profile_missing":          "Нет доступного профиля VPN",
@@ -87,7 +89,7 @@ func RecordVPNError(path, event, source string, code int32) {
 		return
 	}
 	switch source {
-	case "NEVPNErrorDomain", "NEVPNConnectionErrorDomain", "PacketTunnel":
+	case "NEVPNErrorDomain", "NEVPNConnectionErrorDomain", "NEProviderStopReason", "PacketTunnel":
 	default:
 		source = "iOS"
 	}

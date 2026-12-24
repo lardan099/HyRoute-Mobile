@@ -139,12 +139,13 @@ type trafficConfiguration struct {
 
 type trafficProxy struct {
 	tag    string
+	label  string
 	config *serial.TypedMessage
 }
 
 func init() {
 	common.Must(common.RegisterConfig((*wrapperspb.UInt32Value)(nil), func(ctx context.Context, raw any) (any, error) {
-		state, ok := ctx.Value(trafficContextKey{}).(trafficConfiguration)
+		state, ok := ctx.Value(trafficContextKey{}).(*trafficConfiguration)
 		index := raw.(*wrapperspb.UInt32Value).Value
 		if !ok || int(index) >= len(state.proxies) {
 			return nil, errors.New("missing HyRoute outbound for traffic journal")
@@ -158,7 +159,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return &trafficOutbound{Outbound: outbound.(proxy.Outbound), network: state.network, tag: target.tag}, nil
+		return &trafficOutbound{Outbound: outbound.(proxy.Outbound), network: state.network, tag: target.tag, label: target.label}, nil
 	}))
 }
 
@@ -171,14 +172,15 @@ func (p *vpnConfiguration) instrumentTraffic(ctx context.Context, config *core.C
 		if outbound.Tag == probeTag {
 			continue
 		}
-		state.proxies[i] = trafficProxy{tag: outbound.Tag, config: outbound.ProxySettings}
+		state.proxies[i] = trafficProxy{tag: outbound.Tag, label: p.labels[outbound.Tag], config: outbound.ProxySettings}
 		outbound.ProxySettings = serial.ToTypedMessage(wrapperspb.UInt32(uint32(i)))
 	}
-	return context.WithValue(ctx, trafficContextKey{}, state)
+	return context.WithValue(ctx, trafficContextKey{}, &state)
 }
 
 type trafficOutbound struct {
 	proxy.Outbound
+	label   string
 	network *vpnConfiguration
 	tag     string
 }
@@ -193,8 +195,9 @@ func (p *trafficOutbound) Process(ctx context.Context, link *transport.Link, dia
 		return p.Outbound.Process(ctx, link, dialer)
 	}
 	if p.network.health != nil && (inbound.Tag == "hyroute-tun" || p.network.balancers[inbound.Tag]) {
-		if finish := p.network.health.use(p.tag); finish != nil {
+		if finish, responses := p.network.health.use(p.tag); finish != nil {
 			defer finish()
+			link = &transport.Link{Reader: link.Reader, Writer: chainResponseWriter{Writer: link.Writer, responses: responses}}
 		}
 	}
 	if !journal.enabled.Load() {
@@ -202,7 +205,7 @@ func (p *trafficOutbound) Process(ctx context.Context, link *transport.Link, dia
 	}
 	outbounds := session.OutboundsFromContext(ctx)
 	target := outbounds[len(outbounds)-1].Target
-	event := trafficEvent{Flow: flow, Stage: "hop", Destination: target.String(), Profile: p.network.labels[p.tag]}
+	event := trafficEvent{Flow: flow, Stage: "hop", Destination: target.String(), Profile: p.label}
 	if ctx.Value(trafficFlowKey{}) == nil && inbound.Tag == "hyroute-tun" {
 		ctx = context.WithValue(ctx, trafficFlowKey{}, true)
 		event.Stage = "route"

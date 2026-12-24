@@ -1,9 +1,11 @@
 package mobile
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -349,6 +351,33 @@ func TestSubscriptionImportSupportsDeviceLimitedPanelsAndJSONFallback(t *testing
 		if other.Header.Get(key) != "" {
 			t.Errorf("forwarded %s across origins", key)
 		}
+	}
+}
+
+func TestSubscriptionRetriesBrokenConnectionButNotHTTPFailure(t *testing.T) {
+	var requests, dials atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path == "/denied" {
+			http.Error(w, "provider-secret", 403)
+			return
+		}
+		io.WriteString(w, "hy2://fixture@nl.example:443#NL")
+	}))
+	defer server.Close()
+	client := server.Client()
+	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return nil, io.EOF
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	if _, err := fetchSubscription(client, server.URL); err != nil || dials.Load() != 2 {
+		t.Fatalf("fresh connection did not recover: %v", err)
+	}
+	_, err := fetchSubscription(client, server.URL+"/denied?token=private")
+	if err == nil || err.Error() != "сервер подписки ответил HTTP 403" || requests.Load() != 2 {
+		t.Fatalf("HTTP rejection retried or exposed provider details: %v", err)
 	}
 }
 

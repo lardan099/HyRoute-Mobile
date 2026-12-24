@@ -103,7 +103,11 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return &vpnFlowRouter{Router: delegate.(routing.Router), vpnContextValue: state}, nil
+		router := &vpnFlowRouter{Router: delegate.(routing.Router), vpnContextValue: state}
+		router.journal, _ = ctx.Value(trafficContextKey{}).(*trafficConfiguration)
+		router.active.Store(state.configuration.plan)
+		router.prepareGroupChecks(ctx)
+		return router, nil
 	}))
 	common.Must(common.RegisterConfig((*wrapperspb.StringValue)(nil), func(ctx context.Context, raw any) (any, error) {
 		if raw.(*wrapperspb.StringValue).Value == probeTag {
@@ -225,12 +229,25 @@ func (p *vpnConfiguration) start(ctx context.Context, hooks VPNPlatform) (*core.
 		_ = instance.Close()
 		return nil, err
 	}
+	instance.GetFeature(routing.RouterType()).(*vpnFlowRouter).startGroupChecks(instance)
 	return instance, nil
 }
 
 type vpnFlowRouter struct {
 	routing.Router
 	vpnContextValue
+	active       atomic.Pointer[VPNPlan]
+	journal      *trafficConfiguration
+	added        int
+	groupChecks  map[string]*serverGroupSelector
+	cancelGroups context.CancelFunc
+}
+
+func (r *vpnFlowRouter) Close() error {
+	if r.cancelGroups != nil {
+		r.cancelGroups()
+	}
+	return r.Router.Close()
 }
 
 type vpnFlowRoute struct {
@@ -242,8 +259,28 @@ func (r vpnFlowRoute) GetOutboundGroupTags() []string { return nil }
 func (r vpnFlowRoute) GetOutboundTag() string         { return r.tag }
 func (r vpnFlowRoute) GetRuleTag() string             { return "" }
 
+type vpnGroupInbound struct {
+	routing.Context
+	tag string
+}
+
+func (r vpnGroupInbound) GetInboundTag() string { return r.tag }
+
 func (r *vpnFlowRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
+	if group := r.configuration.hysteriaGroups[ctx.GetInboundTag()]; group != "" {
+		route, err := r.PickRoute(vpnGroupInbound{Context: ctx, tag: group})
+		if err != nil {
+			return nil, err
+		}
+		if tag := r.configuration.hysteriaVision[route.GetOutboundTag()]; tag != "" {
+			return vpnFlowRoute{ctx, tag}, nil
+		}
+		return route, nil
+	}
 	if r.configuration.balancers[ctx.GetInboundTag()] {
+		if check := r.groupChecks[ctx.GetInboundTag()]; check != nil {
+			return vpnFlowRoute{ctx, check.selectOutbound()}, nil
+		}
 		return r.Router.PickRoute(ctx)
 	}
 	return vpnFlowRoute{ctx, r.route(ctx)}, nil
@@ -267,7 +304,10 @@ func vpnSubject(ctx routing.Context) (subject rules.Subject) {
 }
 
 func (r *vpnFlowRouter) route(ctx routing.Context) string {
-	plan := r.configuration.plan
+	plan := r.active.Load()
+	if plan == nil {
+		plan = r.configuration.plan
+	}
 	subject := vpnSubject(ctx)
 	if subject.Proto == 0 {
 		return blockTag

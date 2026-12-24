@@ -56,6 +56,8 @@ final class SubscriptionAndRulesTests: XCTestCase {
   func testRulesExposeRepairBeforeLongListAndSettingsInTheirOwnPane() {
     let app = launch()
     tap(app.buttons["tab-rules"])
+    XCTAssertTrue(app.staticTexts["rules-repair-label"].isHittable)
+    XCTAssertTrue(app.buttons["rule-row-0"].isHittable)
     tap(app.buttons["rules-repair"])
     tap(app.buttons["geosite:telegram"].firstMatch)
     XCTAssertTrue(app.navigationBars["Правило"].waitForExistence(timeout: 10))
@@ -93,7 +95,7 @@ final class SubscriptionAndRulesTests: XCTestCase {
   func testOpensTrafficJournalFromHome() {
     let app = launch()
     tap(app.buttons["dashboard-settings"])
-    tap(app.buttons["traffic-journal"])
+    tap(app.buttons["Журнал подключений"])
     XCTAssertTrue(app.navigationBars["Журнал подключений"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.switches["trafficLogging"].exists)
     XCTAssertTrue(app.buttons["traffic-only-errors"].exists)
@@ -102,7 +104,7 @@ final class SubscriptionAndRulesTests: XCTestCase {
   func testTrafficFilterAndClearRequireConfirmation() {
     let app = launch(traffic: true)
     tap(app.buttons["dashboard-settings"])
-    tap(app.buttons["traffic-journal"])
+    tap(app.buttons["Журнал подключений"])
     let good = app.staticTexts["www.example.test"]
     let failed = app.staticTexts["api.example.test"]
     XCTAssertTrue(good.waitForExistence(timeout: 10))
@@ -285,6 +287,18 @@ final class SubscriptionAndRulesTests: XCTestCase {
     XCTAssertTrue(app.buttons["dashboard-profile-demo-entry"].isHittable)
   }
 
+  func testServerInfoShowsTransportAndRunsSingleProbe() {
+    let app = launch()
+    let info = app.buttons["dashboard-info-fi"]
+    if !info.waitForExistence(timeout: 3) { tap(app.buttons["dashboard-subscription-preview"]) }
+    tap(info)
+    XCTAssertTrue(app.staticTexts["HYSTERIA2 / GECKO / UDP"].waitForExistence(timeout: 5))
+    tap(app.buttons["Проверить задержку"])
+    let server = app.buttons["dashboard-profile-fi"]
+    let measured = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "33 мс"), object: server)
+    XCTAssertEqual(XCTWaiter.wait(for: [measured], timeout: 10), .completed)
+  }
+
   func testChecksSubscriptionOnHomeAndSharesResultsWithServerDetails() {
     let app = launch()
     tap(app.buttons["dashboard-subscription-preview"])
@@ -300,6 +314,14 @@ final class SubscriptionAndRulesTests: XCTestCase {
     let result = app.staticTexts["subscription-result-fi"]
     XCTAssertTrue(result.waitForExistence(timeout: 10))
     XCTAssertEqual(result.label, "42 мс")
+  }
+
+  func testEmptyHomeOffersImportWithoutShowingConnect() {
+    let app = launch(screen: "empty")
+    XCTAssertTrue(app.staticTexts["dashboard-vpn-status"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["dashboard-vpn-button"].exists)
+    tap(app.buttons["dashboard-add-first-subscription"])
+    XCTAssertTrue(app.textViews["import-input"].waitForExistence(timeout: 10))
   }
 
   func testInvalidImportKeepsInputAndShowsErrorNextToSubmit() {

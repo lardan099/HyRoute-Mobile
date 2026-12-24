@@ -1,6 +1,11 @@
 import Foundation
 import NetworkExtension
 
+struct SwitchServerCommand: Codable {
+  static let limit = 1024 * 1024
+  let switchServerState: String
+}
+
 struct VPNStartup {
   enum Outcome: Equatable { case waiting, connected, rejected, timedOut }
 

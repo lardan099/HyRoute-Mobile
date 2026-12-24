@@ -183,7 +183,7 @@ func keepLocal(fresh, old hysteria.Profile) hysteria.Profile {
 	}
 	fresh.Bandwidth, fresh.Hop, fresh.Congestion, fresh.QUIC = old.Bandwidth, hop, old.Congestion, old.QUIC
 	fresh.FastOpen, fresh.PinServerIP, fresh.TLS.CA = old.FastOpen, old.PinServerIP, old.TLS.CA
-	if fresh.Obfs.Type == old.Obfs.Type {
+	if fresh.Obfs.Type == old.Obfs.Type && fresh.Obfs.MinPacketSize == 0 && fresh.Obfs.MaxPacketSize == 0 {
 		fresh.Obfs.MinPacketSize, fresh.Obfs.MaxPacketSize = old.Obfs.MinPacketSize, old.Obfs.MaxPacketSize
 	}
 	return fresh

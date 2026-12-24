@@ -109,6 +109,7 @@ struct VPNProfile: Decodable, Identifiable {
   let name: String
   let host: String?
   let `protocol`: String?
+  let transportLabel: String?
   let balance: Bool?
   let balanceStrategy: String?
   let missing: Bool?
@@ -129,6 +130,30 @@ struct VPNProfile: Decodable, Identifiable {
     let distinct = parts.filter { $0.compare(transport, options: .caseInsensitive) != .orderedSame }
     return distinct.isEmpty ? title : distinct.joined(separator: " · ")
   }
+
+  var serverLabel: String {
+    if let transportLabel { return transportLabel }
+    if balance == true || `protocol` == "group" { return transport }
+    return `protocol` == "vless" ? "VLESS" : "HYSTERIA2 / UDP"
+  }
+
+  var flag: Character? {
+    title.first { character in
+      let scalars = character.unicodeScalars
+      return scalars.count == 2 && scalars.allSatisfy { (0x1F1E6...0x1F1FF).contains($0.value) }
+    }
+  }
+
+  var rowTitle: String {
+    guard let flag else { return title }
+    let text = title.replacingOccurrences(of: String(flag), with: "").trimmingCharacters(in: .whitespaces)
+    return text.isEmpty ? (host ?? title) : text
+  }
+
+  func matches(_ query: String) -> Bool {
+    query.isEmpty || title.localizedCaseInsensitiveContains(query) ||
+      serverLabel.localizedCaseInsensitiveContains(query) || transport.localizedCaseInsensitiveContains(query)
+  }
 }
 
 struct ServerGroup: Codable, Identifiable {
@@ -136,6 +161,12 @@ struct ServerGroup: Codable, Identifiable {
   var name: String
   var primary: [String]
   var reserve: String
+  var toleranceMs: Int? = nil
+
+  var switchThreshold: Int {
+    guard let toleranceMs, (10...1000).contains(toleranceMs) else { return 50 }
+    return toleranceMs
+  }
 }
 
 struct SplitDNS: Codable {
@@ -155,6 +186,7 @@ struct Subscription: Decodable, Identifiable {
   let refreshedAt: Int64?
   let attemptedAt: Int64?
   let refreshFailed: Bool?
+  let refreshIssue: String?
 
   var name: String {
     guard let title, !title.isEmpty else { return "Импортированные серверы" }

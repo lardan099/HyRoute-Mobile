@@ -1,8 +1,14 @@
 import Foundation
 
 enum VPNStorage {
-  private static var sharedDirectory: URL? {
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.io.hyroute.mobile")
+  private static let sharedDirectory = FileManager.default.containerURL(
+    forSecurityApplicationGroupIdentifier: "group.io.hyroute.mobile"
+  )
+
+  static var providerHint: String {
+    sharedDirectory == nil
+      ? "Общая группа недоступна. Проверьте подписи приложения и расширения VPN, их App ID и группу group.io.hyroute.mobile."
+      : "Попробуйте переподключить VPN."
   }
 
   static var sharedGeodata: URL? {
@@ -81,10 +87,4 @@ struct ProbeCommand: Codable {
   var scope: String?
   var id: String?
   var state: String?
-}
-
-struct TrafficCommand: Codable {
-  enum Action: String, Codable { case trafficStatus, trafficSet, trafficClear, vpnJournal }
-  let action: Action
-  var enabled: Bool?
 }

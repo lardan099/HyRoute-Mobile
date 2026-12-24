@@ -219,6 +219,11 @@ actor NativeCore {
 
 @MainActor
 final class Client: ObservableObject, VPNCommandTarget {
+  private struct PreparedVPNLaunch {
+    let state: String
+    let geodata: Data
+  }
+
   static let shared = Client()
   private let core = NativeCore.shared
   private var manager: NETunnelProviderManager?
@@ -231,6 +236,7 @@ final class Client: ObservableObject, VPNCommandTarget {
   private var stateRevision = 0
   private var startingFingerprint: Data?
   private var privateTunnelJournal: [VPNJournalEvent] = []
+  private var trafficRevision = 0
   private var runningCommand = false
   private var startupReport: UUID?
   @Published private(set) var preferencesPending = false
@@ -245,6 +251,9 @@ final class Client: ObservableObject, VPNCommandTarget {
   @Published private(set) var autoReconnect = UserDefaults.standard.bool(forKey: "vpnAutoReconnect")
   @Published private(set) var blockOnDrop = UserDefaults.standard.bool(forKey: "vpnBlockOnDrop")
   @Published var error: String?
+  @Published var vpnFailure: String?
+  @Published private(set) var refreshingSubscription: String?
+  @Published private var refreshErrors: Set<String> = []
 
   func load() async {
     if await change("Не удалось открыть хранилище HyRoute.", {
@@ -260,6 +269,7 @@ final class Client: ObservableObject, VPNCommandTarget {
 
   func toggleVPN() async {
     guard !runningCommand, !restartingVPN, !vpnBusy, !stoppingVPN else { return }
+    vpnFailure = nil
     if vpnStatus.isActiveTunnel { await stopVPN() }
     else { await startVPN() }
   }
@@ -272,12 +282,13 @@ final class Client: ObservableObject, VPNCommandTarget {
     guard canApplyVPNChanges, !runningCommand, !restartingVPN, !vpnBusy, !stoppingVPN else { return }
     restartingVPN = true
     defer { restartingVPN = false }
-    error = nil
+    vpnFailure = nil
+    guard let prepared = await prepareVPNLaunch() else { return }
     await stopVPN()
-    guard error == nil else { return }
+    guard vpnFailure == nil else { return }
     do { try await waitForCommandStatus(connected: false) }
-    catch { self.error = error.localizedDescription; return }
-    await startVPN()
+    catch { vpnFailure = error.localizedDescription; return }
+    await startVPN(prepared: prepared)
   }
 
   private func stopVPN() async {
@@ -291,7 +302,7 @@ final class Client: ObservableObject, VPNCommandTarget {
       if manager?.isOnDemandEnabled == true { try await disarmRecovery() }
     } catch {
       stoppingVPN = false
-      self.error = "Не удалось отключить автовосстановление VPN. Повторите попытку."
+      vpnFailure = "Не удалось отключить автовосстановление VPN. Повторите попытку."
       return
     }
     if active {
@@ -301,7 +312,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     syncVPNStatus()
   }
 
-  private func startVPN() async {
+  private func startVPN(prepared: PreparedVPNLaunch? = nil) async {
     guard state.selected != nil, !vpnStatus.isActiveTunnel, vpnStatus != .disconnecting else { return }
     attemptID = UUID()
     startupReport = nil
@@ -309,7 +320,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     defer { vpnBusy = false }
     mayRetryExtension = true
     await core.record("vpn_request")
-    await launchVPN()
+    await launchVPN(prepared: prepared)
   }
 
   func runCommand(_ command: VPNCommand) async throws -> VPNCommand.Result {
@@ -319,6 +330,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     runningCommand = true
     defer { runningCommand = false }
     error = nil
+    vpnFailure = nil
     if !ready { await load() }
     guard ready else { throw ClientMessage(text: error ?? "Не удалось открыть хранилище HyRoute.") }
     if !stoppingVPN && startup == nil {
@@ -333,12 +345,12 @@ final class Client: ObservableObject, VPNCommandTarget {
   func startForCommand() async throws {
     guard state.selected != nil else { throw ClientMessage(text: "Добавьте подписку и выберите сервер в HyRoute.") }
     await startVPN()
-    if let error { throw ClientMessage(text: error) }
+    if let vpnFailure { throw ClientMessage(text: vpnFailure) }
   }
 
   func stopForCommand() async throws {
     await stopVPN()
-    if let error { throw ClientMessage(text: error) }
+    if let vpnFailure { throw ClientMessage(text: vpnFailure) }
   }
 
   func selectForCommand(_ id: String) async throws {
@@ -357,7 +369,7 @@ final class Client: ObservableObject, VPNCommandTarget {
       syncVPNStatus()
       if connected {
         if vpnStatus == .connected { return }
-        if startupReport == nil && !vpnBusy, let error { throw ClientMessage(text: error) }
+        if startupReport == nil && !vpnBusy, let vpnFailure { throw ClientMessage(text: vpnFailure) }
       } else if vpnStatus == .disconnected || vpnStatus == .invalid {
         return
       }
@@ -368,8 +380,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     }
   }
 
-  private func launchVPN() async {
-    startingFingerprint = nil
+  private func prepareVPNLaunch() async -> PreparedVPNLaunch? {
     do {
       let snapshot = try await core.vpnState()
       let unavailableGeo = await core.unavailableGeo(in: snapshot)
@@ -377,31 +388,53 @@ final class Client: ObservableObject, VPNCommandTarget {
         await core.recordVPNError("vpn_geo_local_error", source: "HyRoute", code: Int32(TunnelStartError.geodata.rawValue))
         let shown = unavailableGeo.prefix(4).joined(separator: ", ")
         let extra = unavailableGeo.count > 4 ? " и ещё \(unavailableGeo.count - 4)" : ""
-        error = "Недоступны категории \(shown)\(extra). В «Правилах» откройте «Настройки», затем «Базы правил». Обновите базы или выберите доступные категории."
-        return
+        vpnFailure = "Недоступны категории \(shown)\(extra). В «Правилах» откройте «Настройки», затем «Базы правил». Обновите базы или выберите доступные категории."
+        return nil
       }
       do {
-        try await requestTunnel(snapshot)
+        return PreparedVPNLaunch(state: snapshot, geodata: try await core.geodataSnapshot(for: snapshot))
+      } catch {
+        await logVPNError(error, event: "vpn_geo_bundle_error")
+        vpnFailure = "Не удалось подготовить категории GeoSite/GeoIP. Проверьте базы в настройках правил."
+      }
+    } catch {
+      await logVPNError(error, event: "vpn_state_error")
+      vpnFailure = "Не удалось прочитать настройки VPN. Подробности в журнале."
+    }
+    return nil
+  }
+
+  private func launchVPN(prepared: PreparedVPNLaunch? = nil) async {
+    startingFingerprint = nil
+    let launch: PreparedVPNLaunch
+    if let prepared { launch = prepared }
+    else {
+      guard let prepared = await prepareVPNLaunch() else { return }
+      launch = prepared
+    }
+    do {
+      do {
+        try await requestTunnel(launch)
       } catch let error as NEVPNError where error.code == .configurationStale {
         await core.record("vpn_preferences_stale")
-        try await requestTunnel(snapshot)
+        try await requestTunnel(launch)
       }
-      startingFingerprint = vpnFingerprint(snapshot)
+      startingFingerprint = vpnFingerprint(launch.state)
       watchStartup()
       await core.record("vpn_handoff")
     } catch CoreError.missingTunnelExtension {
       await core.record("vpn_provider_missing")
-      error = "В установленной сборке нет Packet Tunnel. При подписи IPA сохраните VPN-расширение."
+      vpnFailure = "В установленной сборке нет Packet Tunnel. При подписи IPA сохраните VPN-расширение."
     } catch let message as ClientMessage {
-      error = message.text
+      vpnFailure = message.text
     } catch {
       await logVPNError(error, event: "vpn_system_error")
-      self.error = "iOS отклонила запуск VPN. Код \((error as NSError).code). Подробности в журнале."
+      self.vpnFailure = "iOS отклонила запуск VPN. Код \((error as NSError).code). Подробности в журнале."
       syncVPNStatus()
     }
   }
 
-  private func requestTunnel(_ snapshot: String) async throws {
+  private func requestTunnel(_ launch: PreparedVPNLaunch) async throws {
     let current = try await vpnManager()
     if !current.isEnabled {
       await core.record("vpn_permission")
@@ -440,17 +473,14 @@ final class Client: ObservableObject, VPNCommandTarget {
     }
     guard let updatedSession = current.connection as? NETunnelProviderSession else { throw CoreError.invalidResult }
     guard !activeStatuses.contains(updatedSession.status) else { return }
-    try await startManualTunnel(snapshot, with: updatedSession)
+    try await startManualTunnel(launch, with: updatedSession)
   }
 
-  private func startManualTunnel(_ snapshot: String, with session: NETunnelProviderSession) async throws {
-    let geodata: Data
-    do { geodata = try await core.geodataSnapshot(for: snapshot) }
-    catch {
-      await logVPNError(error, event: "vpn_geo_bundle_error")
-      throw ClientMessage(text: "Не удалось подготовить категории GeoSite/GeoIP. Проверьте базы в настройках правил.")
-    }
-    var options: [String: NSObject] = ["state": snapshot as NSString, "trafficLogging": NSNumber(value: trafficLogging)]
+  private func startManualTunnel(_ launch: PreparedVPNLaunch, with session: NETunnelProviderSession) async throws {
+    let geodata = launch.geodata
+    var options: [String: NSObject] = ["state": launch.state as NSString, "trafficLogging": NSNumber(value: trafficLogging)]
+    let hints = HyRouteProbeHints()
+    if !hints.isEmpty { options["probeHints"] = hints as NSString }
     if geodata.isEmpty {
       try session.startTunnel(options: options)
       return
@@ -554,29 +584,35 @@ final class Client: ObservableObject, VPNCommandTarget {
     catch { await core.record("vpn_recovery_storage_error") }
   }
 
-  func journal() async throws -> [VPNJournalEvent] {
+  func journal() async throws -> (events: [VPNJournalEvent], providerFailed: Bool) {
     #if targetEnvironment(simulator)
     if ProcessInfo.processInfo.environment["HYROUTE_LAYOUT_PREVIEW"] == "vpn-log" {
       let now = Int64(Date.now.timeIntervalSince1970 * 1000)
-      return [
+      return ([
         VPNJournalEvent(at: now, message: "VPN подключён"),
         VPNJournalEvent(at: now - 2_000, message: "Запуск передан iOS"),
         VPNJournalEvent(at: now - 4_000, message: "Запрошено подключение VPN")
-      ]
+      ], false)
     }
     #endif
     let events = try await core.journal()
-    if [.connected, .reasserting].contains(vpnStatus),
-       let session = manager?.connection as? NETunnelProviderSession,
-       let command = try? JSONEncoder().encode(TrafficCommand(action: .vpnJournal)),
-       let raw = try? await session.hyRouteMessage(command),
-       let provider = try? JSONDecoder().decode([VPNJournalEvent].self, from: raw) {
-      privateTunnelJournal = provider
+    var providerFailed = false
+    // A re-signed app may lack the shared group. The provider can serve its
+    // private log even after the tunnel has stopped, without starting a VPN.
+    if vpnStatus != .invalid, let session = manager?.connection as? NETunnelProviderSession {
+      do {
+        let raw = try await TrafficCommand.readVPNJournal { try await session.hyRouteMessage($0) }
+        try Task.checkCancellation()
+        privateTunnelJournal = try JSONDecoder().decode([VPNJournalEvent].self, from: raw)
+      } catch {
+        try Task.checkCancellation()
+        providerFailed = VPNStorage.tunnelJournal.isEmpty
+      }
     }
     var seen = Set<VPNJournalEvent>()
     let recent = (events + privateTunnelJournal).sorted { $0.at > $1.at }
       .filter { seen.insert($0).inserted }.prefix(160)
-    return Array(recent)
+    return (Array(recent), providerFailed)
   }
 
   func setTrafficLogging(_ enabled: Bool) async throws {
@@ -599,22 +635,52 @@ final class Client: ObservableObject, VPNCommandTarget {
   }
 
   private func updateTraffic(_ command: TrafficCommand) async throws {
-    guard vpnStatus == .connected, let session = manager?.connection as? NETunnelProviderSession else { return }
-    let response = try await session.hyRouteMessage(JSONEncoder().encode(command))
-    guard !Task.isCancelled, vpnStatus == .connected, session === manager?.connection else { return }
-    trafficEvents = try JSONDecoder().decode([TrafficEvent].self, from: response)
+    guard vpnStatus == .connected else { return }
+    guard let owner = manager, let session = owner.connection as? NETunnelProviderSession else {
+      throw CoreError.invalidResult
+    }
+
+    let reading = command.action == .trafficStatus
+    if !reading { trafficRevision += 1 }
+    let revision = trafficRevision
+    let attempt = attemptID
+    let token = UUID()
+    let encoder = JSONEncoder()
+    var request = command
+    request.transfer = token
+
+    do {
+      let first = try await session.hyRouteMessage(encoder.encode(request))
+      if reading {
+        let response = try await TrafficJournalTransfer.read(first: first) { offset in
+          let page = TrafficCommand(action: .trafficChunk, transfer: token, offset: offset)
+          return try await session.hyRouteMessage(encoder.encode(page))
+        }
+        guard !Task.isCancelled, revision == trafficRevision, attempt == attemptID,
+              vpnStatus == .connected, manager === owner else { return }
+        trafficEvents = try JSONDecoder().decode([TrafficEvent].self, from: response)
+      } else if !first.isEmpty && first.first != UInt8(ascii: "[") {
+        throw TrafficJournalTransfer.InvalidResponse()
+      }
+    } catch {
+      if reading && (Task.isCancelled || revision != trafficRevision || attempt != attemptID ||
+                     vpnStatus != .connected || manager !== owner) { return }
+      throw error
+    }
   }
 
   func probeHandle(scope: String, id: String) async throws -> ProbeHandle {
     #if targetEnvironment(simulator)
     if ProcessInfo.processInfo.environment["HYROUTE_UI_TEST"] == "1" {
-      let profiles = scope == "profile" ? state.profiles.filter { $0.id == id } :
+      let profiles = scope != "subscription" ? state.profiles.filter { $0.id == id } :
         state.subscriptions.first { $0.id == id }?.servers.filter { $0.missing != true } ?? []
       let handle = ProbeHandle(snapshot: "", scope: scope, id: id, journal: "", session: nil)
       let rows = profiles.flatMap { profile in
         (0..<(profile.balance == true ? 2 : 1)).map { index in
           ProbeSnapshot.Row(profileId: profile.id, name: profile.title, host: "node\(index + 1).example.test",
-                            status: "ok", ms: (scope == "profile" ? 33 : 42) + index)
+                            status: "ok", ms: (scope == "profile" ? 33 : 42) + index,
+                            family: "IPv4", udpStatus: scope == "diagnostic" ? "ok" : nil,
+                            udpMs: scope == "diagnostic" ? 25 : nil)
         }
       }
       handle.simulatorResult = ProbeSnapshot(done: true, results: rows)
@@ -646,7 +712,7 @@ final class Client: ObservableObject, VPNCommandTarget {
       } else if outcome == .timedOut {
         stoppingVPN = true
         connection.stopVPNTunnel()
-        error = "VPN не запустился за 35 секунд."
+        vpnFailure = "VPN не запустился за 35 секунд."
         Task { await core.record("vpn_start_timeout") }
       }
     } else if status == .disconnected || status == .invalid {
@@ -663,6 +729,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     } else if status == .connected && vpnStatus != .connected && trafficLogging {
       Task { try? await updateTraffic(TrafficCommand(action: .trafficSet, enabled: true)) }
     }
+    if status == .connected && vpnStatus != .connected { vpnFailure = nil }
     vpnStatus = stoppingVPN ? .disconnecting : status
   }
 
@@ -686,7 +753,7 @@ final class Client: ObservableObject, VPNCommandTarget {
   }
 
   private func reportDisconnect(_ connection: NEVPNConnection, event: String, message: String) {
-    error = message
+    vpnFailure = message
     let attempt = attemptID
     if event == "vpn_start_failed" { startupReport = attempt }
     Task { [weak self] in
@@ -696,15 +763,16 @@ final class Client: ObservableObject, VPNCommandTarget {
       do {
         try await connection.fetchLastDisconnectError()
       } catch {
-        await self.logVPNError(error, event: "vpn_ios_error")
-        guard self.attemptID == attempt, self.vpnStatus != .connected else { return }
         let detail = error as NSError
-        if event == "vpn_start_failed", self.mayRetryExtension,
-           self.vpnStatus == .disconnected || self.vpnStatus == .invalid,
-           detail.domain == NEVPNConnectionErrorDomain,
-           NEVPNConnectionError(rawValue: detail.code) == .pluginFailed {
+        let duringStartup = event == "vpn_start_failed"
+        let pluginFailed = detail.domain == NEVPNConnectionErrorDomain &&
+          NEVPNConnectionError(rawValue: detail.code) == .pluginFailed
+        await self.logVPNError(error, event: pluginFailed ? "vpn_ios_plugin_failed" : "vpn_ios_error")
+        guard self.attemptID == attempt, self.vpnStatus != .connected else { return }
+        if duringStartup, pluginFailed, self.mayRetryExtension,
+           self.vpnStatus == .disconnected || self.vpnStatus == .invalid {
           self.mayRetryExtension = false
-          self.error = nil
+          self.vpnFailure = nil
           self.vpnBusy = true
           defer { self.vpnBusy = false }
           await self.core.record("vpn_extension_retry")
@@ -713,12 +781,13 @@ final class Client: ObservableObject, VPNCommandTarget {
         }
         if detail.domain == TunnelStartError.errorDomain,
            let tunnelError = TunnelStartError(rawValue: detail.code) {
-          self.error = tunnelError.userMessage
-        } else if detail.domain == NEVPNConnectionErrorDomain,
-                  NEVPNConnectionError(rawValue: detail.code) == .pluginFailed {
-          self.error = "iOS не смогла запустить VPN-расширение (код \(detail.code))."
+          self.vpnFailure = tunnelError.userMessage
+        } else if pluginFailed {
+          self.vpnFailure = duringStartup
+            ? "VPN-расширение iOS завершилось во время запуска (код \(detail.code))."
+            : "VPN-расширение iOS неожиданно завершилось при активном VPN (код \(detail.code))."
         } else {
-          self.error = message + " Код \(detail.code)."
+          self.vpnFailure = message + " Код \(detail.code)."
         }
       }
     }
@@ -733,12 +802,16 @@ final class Client: ObservableObject, VPNCommandTarget {
   }
 
   func loadLayoutPreview() -> Bool {
+    if ProcessInfo.processInfo.environment["HYROUTE_LAYOUT_PREVIEW"] == "empty" {
+      ready = true
+      return true
+    }
     let fixture = """
     {
       "subscriptions": [{"id":"preview","title":"Серверы","canRefresh":true,"refreshedAt":1795400000,
         "usedBytes":5927054868,"limitBytes":21474836480,"expiresAt":1893456000,"servers":[
         {"id":"auto","name":"Автовыбор","protocol":"vless","balance":true,"balanceStrategy":"leastPing"},
-        {"id":"fi","name":"🇫🇮 Хельсинки · Северный узел | Hysteria 2","protocol":"hysteria2"},
+        {"id":"fi","name":"🇫🇮 Хельсинки · Северный узел | Hysteria 2","protocol":"hysteria2","transportLabel":"HYSTERIA2 / GECKO / UDP"},
         {"id":"nl","name":"🇳🇱 Амстердам · Резервный сервер | VLESS","protocol":"vless"},
         {"id":"jp","name":"🇯🇵 Токио · Восточная Азия | Hysteria 2","protocol":"hysteria2"},
         {"id":"de","name":"🇩🇪 Франкфурт · Основной европейский сервер | VLESS","protocol":"vless"},
@@ -808,20 +881,45 @@ final class Client: ObservableObject, VPNCommandTarget {
     await applySettingsChange(updated)
   }
 
+  func refreshIssue(_ item: Subscription) -> String? {
+    guard refreshingSubscription != item.id else { return nil }
+    if refreshErrors.contains(item.id) { return "Не удалось сохранить обновление. Список сохранён." }
+    guard item.refreshFailed == true else { return item.refreshIssue }
+    return (item.refreshIssue ?? "Обновление не удалось.") + " Список сохранён."
+  }
+
   func refresh(_ id: String) async {
-    let failure = "Не удалось обновить подписку. Сохранён предыдущий список."
-    let updated = await change(failure) {
+    guard !busy else { return }
+    refreshingSubscription = id
+    refreshErrors.remove(id)
+    defer { refreshingSubscription = nil }
+    let updated = await change("", reportError: false) {
       try await self.core.refresh(id)
     }
-    if updated && state.subscriptions.first(where: { $0.id == id })?.refreshFailed == true {
-      error = failure
-    }
+    if !updated { refreshErrors.insert(id) }
   }
 
   func select(_ id: String, reportError: Bool = true) async -> Bool {
     var next = state.settings
     next.selected = id
-    return await save(next, reportError: reportError)
+    let canSwitch = !preferencesPending && state.selected?.id != id && vpnStatus == .connected &&
+      !restartingVPN && !stoppingVPN && !runningCommand
+    return await save(next, reportError: reportError, switchServer: canSwitch)
+  }
+
+  private func applyServerSelection() async {
+    let revision = stateRevision
+    guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
+          let raw = try? await core.vpnState(), revision == stateRevision,
+          let snapshot = HyRouteRecoveryState(raw), let fingerprint = vpnFingerprint(raw) else { return }
+    let encoder = PropertyListEncoder()
+    encoder.outputFormat = .binary
+    guard let message = try? encoder.encode(SwitchServerCommand(switchServerState: snapshot)),
+          message.count <= SwitchServerCommand.limit,
+          let reply = try? await session.hyRouteMessage(message), reply == Data([1]),
+          session.status == .connected, manager?.connection === session else { return }
+    UserDefaults.standard.set(fingerprint, forKey: "vpnAppliedFingerprint")
+    await checkAppliedSettings()
   }
 
   func saveRouting(_ routing: Routing, reportError: Bool = true) async -> Bool {
@@ -949,19 +1047,20 @@ final class Client: ObservableObject, VPNCommandTarget {
       (saved != nil && vpnFingerprint(raw) != saved)
   }
 
-  private func save(_ settings: ClientSettings, reportError: Bool = true) async -> Bool {
-    await change("Не удалось сохранить. Проверьте адреса, порты и цепочки профилей.", reportError: reportError) {
+  private func save(_ settings: ClientSettings, reportError: Bool = true, switchServer: Bool = false) async -> Bool {
+    await change("Не удалось сохранить. Проверьте адреса, порты и цепочки профилей.", reportError: reportError, switchServer: switchServer) {
       try await self.core.save(settings)
     }
   }
 
-  private func change(_ failure: String, reportError: Bool = true, _ operation: () async throws -> ClientState) async -> Bool {
+  private func change(_ failure: String, reportError: Bool = true, switchServer: Bool = false, _ operation: () async throws -> ClientState) async -> Bool {
     guard !busy else { return false }
     busy = true
     defer { busy = false }
     do {
       let updated = try await operation()
       await applySettingsChange(updated)
+      if switchServer && preferencesPending { await applyServerSelection() }
       return true
     } catch {
       if reportError { self.error = failure }

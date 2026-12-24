@@ -5,10 +5,12 @@ package mobile
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -24,6 +26,9 @@ var subscriptionClient = &http.Client{
 	Timeout:       30 * time.Second,
 	CheckRedirect: subscriptionRedirect,
 	Transport: &http.Transport{
+		DialContext:            (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  12 * time.Second,
 		ForceAttemptHTTP2:      true,
 		IdleConnTimeout:        90 * time.Second,
 		MaxResponseHeaderBytes: 64 << 10,
@@ -110,8 +115,32 @@ func appendPanelBalances(primary string, alternate []hysteria.Profile) (string, 
 
 func requestSubscription(client *http.Client, request *http.Request) ([]byte, http.Header, error) {
 	response, err := client.Do(request)
+	// A Wi-Fi or VPN change can strand a pooled connection. Retry the GET
+	// once on a fresh transport, retaining TLS validation and redirect policy.
+	if err != nil && response == nil && request.Context().Err() == nil && retrySubscriptionRequest(err) {
+		if transport, ok := client.Transport.(*http.Transport); ok {
+			retry := *client
+			fresh := transport.Clone()
+			defer fresh.CloseIdleConnections()
+			retry.Transport = fresh
+			ctx, cancel := context.WithTimeout(request.Context(), 8*time.Second)
+			defer cancel()
+			response, err = retry.Do(request.Clone(ctx))
+		}
+	}
 	if err != nil {
 		// Request errors can contain the entire URL, including its token.
+		var dns *net.DNSError
+		var certificate *tls.CertificateVerificationError
+		var network net.Error
+		switch {
+		case errors.As(err, &dns):
+			return nil, nil, errors.New("ошибка DNS подписки")
+		case errors.As(err, &certificate):
+			return nil, nil, errors.New("ошибка сертификата подписки")
+		case errors.As(err, &network) && network.Timeout():
+			return nil, nil, errors.New("таймаут подписки")
+		}
 		return nil, nil, errors.New("сервер подписки недоступен")
 	}
 	defer response.Body.Close()
@@ -126,6 +155,17 @@ func requestSubscription(client *http.Client, request *http.Request) ([]byte, ht
 		return nil, nil, errors.New("ответ подписки больше 5 МБ")
 	}
 	return body, response.Header, nil
+}
+
+func retrySubscriptionRequest(err error) bool {
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return dns.IsTimeout || dns.IsTemporary
+	}
+	var op *net.OpError
+	var network net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.As(err, &op) || (errors.As(err, &network) && network.Timeout())
 }
 
 func subscriptionRedirect(request *http.Request, via []*http.Request) error {
@@ -154,6 +194,12 @@ func SubscriptionImportMessage(raw string) string {
 		}
 	}
 	switch {
+	case raw == "ошибка DNS подписки":
+		return "DNS не смог определить адрес сервера подписки."
+	case raw == "ошибка сертификата подписки":
+		return "Не удалось проверить сертификат сервера подписки."
+	case raw == "таймаут подписки":
+		return "Сервер подписки не ответил вовремя."
 	case strings.HasPrefix(raw, "сервер подписки недоступен"):
 		return "Сервер подписки недоступен. Проверьте интернет и попробуйте ещё раз."
 	case strings.HasPrefix(raw, "сервер вернул веб-страницу"):
@@ -217,7 +263,7 @@ func MergeSubscription(previousJSON, importedJSON, referencedIDsJSON string) (st
 	if err := json.Unmarshal([]byte(importedJSON), &fresh); err != nil || len(fresh.Servers) == 0 {
 		return "", errors.New("в новой подписке нет серверов")
 	}
-	if replacesXrayBalancer(previous.Servers, fresh.Servers) {
+	if len(missingBalances(previous.Servers, fresh.Servers)) != 0 {
 		return "", errors.New("панель не вернула конфигурацию балансировщика Xray. Сохранён предыдущий профиль")
 	}
 	var referenced []string
@@ -226,6 +272,12 @@ func MergeSubscription(previousJSON, importedJSON, referencedIDsJSON string) (st
 			return "", errors.New("список используемых серверов повреждён")
 		}
 	}
+	fresh.mergeServers(previous, referenced)
+	raw, err := json.Marshal(fresh)
+	return string(raw), err
+}
+
+func (fresh *importedSubscription) mergeServers(previous importedSubscription, referenced []string) {
 	keep := make(map[string]bool, len(referenced))
 	for _, id := range referenced {
 		keep[id] = true
@@ -233,21 +285,47 @@ func MergeSubscription(previousJSON, importedJSON, referencedIDsJSON string) (st
 	fresh.Servers, _ = subscription.Merge(previous.Servers, "", fresh.Servers, func(id string) bool {
 		return keep[id]
 	}, rand.Text)
-	raw, err := json.Marshal(fresh)
-	return string(raw), err
 }
 
-func replacesXrayBalancer(previous, fresh []hysteria.Profile) bool {
+func missingBalances(previous, fresh []hysteria.Profile) map[string][]hysteria.Profile {
 	balancers := make(map[string]bool, len(fresh))
 	for _, server := range fresh {
 		balancers[server.Name] = balancers[server.Name] || server.Balance != nil
 	}
+	missing := make(map[string][]hysteria.Profile)
 	for _, server := range previous {
 		if balanced, found := balancers[server.Name]; server.Balance != nil && found && !balanced {
-			return true
+			if server.Missing {
+				if _, exists := missing[server.Name]; !exists {
+					missing[server.Name] = nil
+				}
+				continue
+			}
+			missing[server.Name] = append(missing[server.Name], server)
 		}
 	}
-	return false
+	return missing
+}
+
+// Some panels send a single placeholder link under a balancer's name
+// when their optional JSON response is unavailable. Never route through it.
+func (fresh *importedSubscription) retainBalances(previous importedSubscription) (partial, usable bool) {
+	missing := missingBalances(previous.Servers, fresh.Servers)
+	if len(missing) == 0 {
+		return false, true
+	}
+	servers := make([]hysteria.Profile, 0, len(fresh.Servers))
+	for _, server := range fresh.Servers {
+		if saved, conflict := missing[server.Name]; conflict {
+			servers = append(servers, saved...)
+			missing[server.Name] = nil
+			continue
+		}
+		servers = append(servers, server)
+		usable = true
+	}
+	fresh.Servers = servers
+	return true, usable
 }
 
 func marshalSubscription(result importedSubscription) (string, error) {

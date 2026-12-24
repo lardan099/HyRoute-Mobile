@@ -17,10 +17,16 @@ import (
 const groupSubscriptionID = "server-groups"
 
 type serverGroup struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Primary []string `json:"primary"`
-	Reserve string   `json:"reserve"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Primary     []string `json:"primary"`
+	Reserve     string   `json:"reserve"`
+	ToleranceMS int64    `json:"toleranceMs,omitempty"`
+}
+
+// Keep the desktop range. Missing or zero retains the original mobile threshold.
+func (g serverGroup) validTolerance() bool {
+	return g.ToleranceMS == 0 || (g.ToleranceMS >= 10 && g.ToleranceMS <= 1000)
 }
 
 func (g serverGroup) memberIDs() []string {
@@ -114,6 +120,9 @@ func ChangeServerGroup(raw, id, definition string) (string, error) {
 		}
 		if len(group.Primary) < 1 || len(group.Primary) > 16 {
 			return "", errors.New("выберите от 1 до 16 основных серверов")
+		}
+		if !group.validTolerance() {
+			return "", errors.New("порог переключения должен быть от 10 до 1000 мс")
 		}
 		servers, _ := state.groupCandidates()
 		seen := make(map[string]bool)

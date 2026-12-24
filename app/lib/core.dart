@@ -14,6 +14,10 @@ abstract interface class ClientCore {
   Future<Map<String, String>> launchableApps();
 }
 
+abstract interface class LiveServerControl {
+  Future<bool> switchVPNServer();
+}
+
 abstract interface class VPNControl {
   bool get vpnAvailable;
   Future<String> vpnStatus();
@@ -90,6 +94,7 @@ class PlatformCore
     implements
         ClientCore,
         VPNControl,
+        LiveServerControl,
         VPNSystemSettings,
         ServerGroupControl,
         DiagnosticsControl,
@@ -98,6 +103,10 @@ class PlatformCore
   const PlatformCore();
 
   static const _channel = MethodChannel('io.hyroute/core');
+
+  @override
+  Future<bool> switchVPNServer() async =>
+      await _channel.invokeMethod<bool>('switchVPNServer') ?? false;
 
   @override
   bool get supportsAndroidRules =>
@@ -251,6 +260,7 @@ class Server {
     required this.id,
     required this.name,
     required this.protocol,
+    this.transportLabel,
     this.host = '',
     this.missing = false,
     this.balance = false,
@@ -263,6 +273,7 @@ class Server {
       id: json['id'] as String,
       name: name.isNotEmpty ? name : host,
       host: host,
+      transportLabel: json['transportLabel'] as String?,
       protocol: switch ((json['protocol'], json['balance'])) {
         ('group', _) => 'Группа серверов',
         ('vless', true) => 'VLESS · ${json['balanceStrategy'] ?? 'leastLoad'}',
@@ -278,8 +289,18 @@ class Server {
   final String name;
   final String host;
   final String protocol;
+  final String? transportLabel;
   final bool missing;
   final bool balance;
+
+  String get serverLabel =>
+      transportLabel ??
+      (protocol == 'Hysteria 2' ? 'HYSTERIA2 / UDP' : protocol);
+
+  bool matches(String query) =>
+      name.toLowerCase().contains(query) ||
+      protocol.toLowerCase().contains(query) ||
+      serverLabel.toLowerCase().contains(query);
 }
 
 class Subscription {
@@ -294,6 +315,7 @@ class Subscription {
     this.refreshedAt,
     this.attemptedAt,
     this.refreshFailed = false,
+    this.refreshIssue,
   });
 
   factory Subscription.fromJson(Map<String, dynamic> json) {
@@ -312,6 +334,7 @@ class Subscription {
       refreshedAt: json['refreshedAt'] as int?,
       attemptedAt: json['attemptedAt'] as int?,
       refreshFailed: json['refreshFailed'] == true,
+      refreshIssue: json['refreshIssue'] as String?,
     );
   }
 
@@ -325,6 +348,7 @@ class Subscription {
   final int? refreshedAt;
   final int? attemptedAt;
   final bool refreshFailed;
+  final String? refreshIssue;
 }
 
 class RoutingProfile {
@@ -403,24 +427,36 @@ class ClientState {
 }
 
 class ServerGroup {
-  const ServerGroup(this.id, this.name, this.primary, this.reserve);
+  const ServerGroup(
+    this.id,
+    this.name,
+    this.primary,
+    this.reserve, {
+    this.toleranceMs = 50,
+  });
 
   factory ServerGroup.fromJson(Map<String, dynamic> json) => ServerGroup(
     json['id'] as String,
     json['name'] as String,
     (json['primary'] as List<dynamic>).cast<String>(),
     json['reserve'] as String,
+    toleranceMs: switch (json['toleranceMs']) {
+      int value when value >= 10 && value <= 1000 => value,
+      _ => 50,
+    },
   );
 
   final String id;
   final String name;
   final List<String> primary;
   final String reserve;
+  final int toleranceMs;
 
   Map<String, Object> toJson() => {
     'name': name,
     'primary': primary,
     'reserve': reserve,
+    'toleranceMs': toleranceMs,
   };
 }
 

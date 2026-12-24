@@ -75,9 +75,10 @@ func (r *IOSVPNPlanResult) Issue() string         { return r.issue }
 func (r *IOSVPNPlanResult) GeoCategories() string { return r.geoCategories }
 
 type vpnProfile struct {
-	profile hysteria.Profile
-	tag     string
-	group   []groupMember
+	profile          hysteria.Profile
+	tag              string
+	group            []groupMember
+	groupToleranceMS int64
 }
 
 type groupMember struct {
@@ -87,14 +88,15 @@ type groupMember struct {
 
 // VPNPlan is an immutable snapshot of the selected profiles and local rules.
 type VPNPlan struct {
-	router   *Router
-	profiles []vpnProfile
-	tags     map[string]string
-	selected string
-	appScope string
-	packages []string
-	android  bool
-	splitDNS *splitDNSSettings
+	switchKey [32]byte
+	router    *Router
+	profiles  []vpnProfile
+	tags      map[string]string
+	selected  string
+	appScope  string
+	packages  []string
+	android   bool
+	splitDNS  *splitDNSSettings
 }
 
 // NewVPNPlan validates the saved selection, rules and app scope before a VPN
@@ -156,6 +158,9 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 	if err := state.validateGroupChains(cfg.ViaProfiles); err != nil {
 		return nil, errVPNRules
 	}
+	if len(cfg.Rules) == 0 {
+		cfg.Rules = nil
+	}
 	rawRules, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -168,6 +173,7 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 		return nil, errVPNRules
 	}
 	plan := &VPNPlan{router: router, tags: make(map[string]string), selected: settings.Selected, android: android, splitDNS: settings.SplitDNS}
+	plan.switchKey = state.switchKey(rawRules, android)
 	if android {
 		plan.appScope = settings.AppScope
 		if plan.appScope == "" {
@@ -201,6 +207,9 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 		}
 		target := vpnProfile{profile: profile}
 		if group, ok := groups[id]; ok {
+			if group.validTolerance() {
+				target.groupToleranceMS = group.ToleranceMS
+			}
 			for _, memberID := range group.memberIDs() {
 				member, ok := singles[memberID]
 				if !ok || member.profile.Validate() != nil {
@@ -241,12 +250,16 @@ func (p *VPNPlan) RulePackages() string { return p.router.AndroidPackages() }
 func (p *VPNPlan) DNSServer() string    { return vpnDNS }
 
 type vpnConfiguration struct {
-	plan      *VPNPlan
-	xray      map[string]any
-	balancers map[string]bool
-	labels    map[string]string
-	traffic   *trafficJournal
-	health    *chainHealth
+	plan           *VPNPlan
+	xray           map[string]any
+	balancers      map[string]bool
+	groups         map[string]serverGroupRoute
+	groupProbeURL  string
+	hysteriaGroups map[string]string
+	hysteriaVision map[string]string
+	labels         map[string]string
+	traffic        *trafficJournal
+	health         *chainHealth
 }
 
 func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(context.Context, string) netip.Addr) (*vpnConfiguration, error) {
@@ -262,6 +275,7 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 	var balances, routeRules []any
 	var observation *vless.Balance
 	balancers := make(map[string]bool)
+	groups := make(map[string]serverGroupRoute)
 	labels := map[string]string{directTag: "Напрямую", blockTag: "Блокировка", splitDNSTag: "Раздельный DNS"}
 	resolved := make(map[string]netip.Addr)
 	resolveOnce := func(host string) netip.Addr {
@@ -291,16 +305,15 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 		}
 		prefix := target.tag + "-node-"
 		tag := target.tag + "-balancer"
-		var balance vless.Balance
 		if len(target.group) > 0 {
-			nodes, config, err := p.groupOutbounds(target, prefix, tag, resolveOnce, labels)
+			nodes, group, err := p.groupOutbounds(target, prefix, resolveOnce, labels)
 			if err != nil {
 				return nil, err
 			}
 			outbounds = append(outbounds, nodes...)
-			balances = append(balances, config)
+			groups[tag] = group
 		} else {
-			balance = *profile.Balance
+			balance := *profile.Balance
 			ips := make([]netip.Addr, len(balance.Nodes))
 			for i, node := range balance.Nodes {
 				ips[i] = resolveOnce(node.Host)
@@ -318,16 +331,16 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 			}
 			outbounds = append(outbounds, nodes...)
 			balances = append(balances, config)
+			prefixes = append(prefixes, prefix)
+			routeRules = append(routeRules, map[string]any{"type": "field", "inboundTag": []string{tag}, "balancerTag": tag})
+			if observation == nil || target.profile.ID == p.selected {
+				observation = &balance
+			}
 		}
 		outbounds = append(outbounds, map[string]any{
 			"tag": target.tag, "protocol": "loopback", "settings": map[string]any{"inboundTag": tag},
 		})
-		prefixes = append(prefixes, prefix)
-		routeRules = append(routeRules, map[string]any{"type": "field", "inboundTag": []string{tag}, "balancerTag": tag})
 		balancers[tag] = true
-		if observation == nil || target.profile.ID == p.selected {
-			observation = &balance
-		}
 	}
 	config := map[string]any{
 		"log":       map[string]any{"loglevel": "none", "access": "none", "dnsLog": false},
@@ -343,7 +356,11 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 	if observation != nil {
 		config["burstObservatory"] = observation.Observatory(prefixes)
 	}
-	prepared := &vpnConfiguration{plan: p, xray: config, balancers: balancers, labels: labels}
+	prepared := &vpnConfiguration{
+		plan: p, xray: config, balancers: balancers, groups: groups, groupProbeURL: vless.ProbeURL, labels: labels,
+	}
+	outbounds = prepared.addHysteriaChainEntries(outbounds)
+	config["outbounds"] = outbounds
 	if !p.android {
 		prepared.traffic = new(trafficJournal)
 		prepared.health = newChainHealth(outbounds)
@@ -351,8 +368,9 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 	return prepared, nil
 }
 
-func (p *VPNPlan) groupOutbounds(target vpnProfile, prefix, tag string, resolve func(string) netip.Addr, labels map[string]string) ([]any, map[string]any, error) {
+func (p *VPNPlan) groupOutbounds(target vpnProfile, prefix string, resolve func(string) netip.Addr, labels map[string]string) ([]any, serverGroupRoute, error) {
 	var outbounds []any
+	var primaryTags []string
 	var fallback string
 	for i, member := range target.group {
 		ip := resolve(member.profile.Host)
@@ -379,17 +397,17 @@ func (p *VPNPlan) groupOutbounds(target vpnProfile, prefix, tag string, resolve 
 		if member.reserve {
 			fallback = memberTag
 			labels[memberTag] += " (резерв)"
-		} else if fallback == "" {
-			fallback = memberTag
+		} else {
+			primaryTags = append(primaryTags, memberTag)
+			if fallback == "" {
+				fallback = memberTag
+			}
 		}
 	}
 	if len(outbounds) == 0 {
-		return nil, nil, errors.New("серверы группы недоступны")
+		return nil, serverGroupRoute{}, errors.New("серверы группы недоступны")
 	}
-	return outbounds, map[string]any{
-		"tag": tag, "selector": []string{prefix}, "fallbackTag": fallback,
-		"strategy": map[string]any{"type": "leastPing"},
-	}, nil
+	return outbounds, serverGroupRoute{primary: primaryTags, fallback: fallback, toleranceMS: target.groupToleranceMS}, nil
 }
 
 func profileOutbound(p hysteria.Profile, ip netip.Addr, tag string) (map[string]any, error) {
@@ -444,14 +462,39 @@ func profileOutbound(p hysteria.Profile, ip netip.Addr, tag string) (map[string]
 	}
 	if p.Obfs.Type != "" {
 		settings := map[string]any{"password": p.Obfs.Password}
-		if strings.EqualFold(p.Obfs.Type, "gecko") {
-			settings["minPacketSize"] = p.Obfs.MinPacketSize
-			settings["maxPacketSize"] = p.Obfs.MaxPacketSize
+		mask := strings.ToLower(p.Obfs.Type)
+		if mask == "gecko" {
+			// Xray selects Gecko only when Salamander has a positive packetSize.
+			mask = "salamander"
+			minSize, maxSize := p.Obfs.MinPacketSize, p.Obfs.MaxPacketSize
+			if minSize == 0 {
+				minSize = 512
+			}
+			if maxSize == 0 {
+				maxSize = 1200
+			}
+			if minSize < 1 || minSize > maxSize || maxSize > 2048 {
+				return nil, errors.New("некорректный диапазон размеров пакетов Gecko")
+			}
+			settings["packetSize"] = fmt.Sprintf("%d-%d", minSize, maxSize)
 		}
-		masks = append(masks, map[string]any{"type": strings.ToLower(p.Obfs.Type), "settings": settings})
+		// Xray reverses the JSON masks before wrapping a UDP socket. The
+		// port hopper owns the socket and must wrap it before Gecko/Salamander.
+		masks = append([]any{map[string]any{"type": mask, "settings": settings}}, masks...)
 	}
+	finalMask := map[string]any{}
 	if len(masks) > 0 {
-		stream["finalmask"] = map[string]any{"udp": masks}
+		finalMask["udp"] = masks
+	}
+	if p.Obfs.Type != "" {
+		// Chrome's fixed 1250-byte QUIC packets exceed the mobile path
+		// budget after obfuscation. Use the 1200-byte mobile dialer instead.
+		finalMask["quicParams"] = map[string]any{
+			"disableChromeParrot": true, "disablePathMTUDiscovery": true,
+		}
+	}
+	if len(finalMask) != 0 {
+		stream["finalmask"] = finalMask
 	}
 	return map[string]any{
 		"tag": tag, "protocol": "hysteria", "streamSettings": stream,
@@ -473,12 +516,9 @@ func setDialerProxy(out map[string]any, upstream string) {
 }
 
 func vpnResolve(ctx context.Context, host string) netip.Addr {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap()
-	}
-	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil || len(addresses) == 0 {
+	addresses := vpnAddresses(ctx, host, net.DefaultResolver.LookupNetIP)
+	if len(addresses) == 0 {
 		return netip.Addr{}
 	}
-	return addresses[0].Unmap()
+	return addresses[0]
 }

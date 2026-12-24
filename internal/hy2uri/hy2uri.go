@@ -28,8 +28,10 @@ type Link struct {
 	// Ports is "443", "20000-50000" or "443,20000-50000" (port hopping).
 	Ports string
 
-	ObfsType     string // "", "salamander", "gecko"
-	ObfsPassword string
+	ObfsType      string // "", "salamander", "gecko"
+	ObfsPassword  string
+	MinPacketSize int // Gecko packetSize from Xray's fm
+	MaxPacketSize int
 
 	SNI       string
 	Insecure  bool
@@ -177,12 +179,15 @@ func Parse(s string) (l Link, warnings []string, err error) {
 		return l, nil, fmt.Errorf("unsupported obfs %q", obfsType)
 	}
 	if fm := get("fm"); fm != "" {
-		pass, warn, err := parseFinalMask(fm)
+		mask, warn, err := parseFinalMask(fm)
 		switch {
+		case errors.Is(err, errPacketSize) && l.ObfsType == "":
+			return l, nil, err
 		case err != nil:
 			warnings = append(warnings, "fm: "+err.Error())
-		case l.ObfsType == "" && pass != "":
-			l.ObfsType, l.ObfsPassword = "salamander", pass
+		case l.ObfsType == "" && mask.password != "":
+			l.ObfsType, l.ObfsPassword = mask.kind, mask.password
+			l.MinPacketSize, l.MaxPacketSize = mask.minSize, mask.maxSize
 		}
 		if warn != "" {
 			warnings = append(warnings, "fm: "+warn)
@@ -282,26 +287,49 @@ func mbps(v, name string, warnings *[]string) int {
 // nothing to Hysteria 2 (TLS fingerprint and ALPN are fixed by Hysteria).
 var cosmetic = map[string]bool{"fp": true, "alpn": true, "security": true, "type": true, "encryption": true, "headertype": true}
 
+type udpMask struct {
+	kind, password   string
+	minSize, maxSize int
+}
+
+var errPacketSize = errors.New("invalid Gecko packetSize")
+
 // parseFinalMask reads Xray's "fm" JSON: {"udp":[{"type":"salamander",
 // "settings":{"password":"..."}}]} and returns the salamander password.
-func parseFinalMask(s string) (string, string, error) {
+// A positive packetSize switches the same mask to Gecko.
+func parseFinalMask(s string) (udpMask, string, error) {
 	var fm struct {
 		UDP []struct {
 			Type     string `json:"type"`
 			Settings struct {
-				Password string `json:"password"`
+				Password   string          `json:"password"`
+				PacketSize json.RawMessage `json:"packetSize"`
 			} `json:"settings"`
 		} `json:"udp"`
 	}
 	if err := json.Unmarshal([]byte(s), &fm); err != nil {
-		return "", "", fmt.Errorf("not JSON: %v", err)
+		return udpMask{}, "", fmt.Errorf("not JSON: %v", err)
 	}
-	pass := ""
+	var mask udpMask
 	var other []string
 	for _, m := range fm.UDP {
 		switch t := strings.ToLower(m.Type); {
-		case t == "salamander" && pass == "" && m.Settings.Password != "":
-			pass = m.Settings.Password
+		case (t == "salamander" || t == "gecko") && mask.password == "" && m.Settings.Password != "":
+			mask.kind, mask.password = t, m.Settings.Password
+			size := strings.Trim(string(m.Settings.PacketSize), `"`)
+			if size == "" || size == "0" || size == "null" {
+				continue
+			}
+			lo, hi, ranged := strings.Cut(size, "-")
+			if !ranged {
+				hi = lo
+			}
+			a, errA := strconv.Atoi(lo)
+			b, errB := strconv.Atoi(hi)
+			if errA != nil || errB != nil || min(a, b) < 1 || max(a, b) > 2048 {
+				return udpMask{}, "", errPacketSize
+			}
+			mask.kind, mask.minSize, mask.maxSize = "gecko", min(a, b), max(a, b)
 		default:
 			other = append(other, m.Type)
 		}
@@ -310,7 +338,7 @@ func parseFinalMask(s string) (string, string, error) {
 	if len(other) > 0 {
 		warn = "unsupported mask " + strings.Join(other, ", ") + ": the profile may not connect"
 	}
-	return pass, warn, nil
+	return mask, warn, nil
 }
 
 // cutAny is s up to the first of chars.

@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
@@ -25,6 +29,40 @@ import (
 const probeTag = "hyroute-probe"
 
 type probeHandlerKey struct{}
+
+// Xray reports transport failures before closing the stream. HTTP otherwise
+// sees only EOF. Keep a fixed status code, never profile data or raw errors.
+type probeFailure chan string
+
+func (f probeFailure) SubmitError(err error) {
+	select {
+	case f <- probeFailureStatus(err):
+	default:
+	}
+}
+
+func probeFailureStatus(err error) string {
+	var certificate *tls.CertificateVerificationError
+	message := err.Error()
+	switch {
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETDOWN):
+		return "unreachable"
+	case errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EACCES):
+		return "denied"
+	case errors.Is(err, syscall.EMSGSIZE):
+		return "mtu"
+	case errors.As(err, &certificate), strings.Contains(message, "peer cert is"), strings.Contains(message, "x509:"):
+		return "certificate"
+	case strings.Contains(message, "auth failed code "):
+		return "auth"
+	case strings.Contains(message, "timeout: no recent network activity"), strings.Contains(message, "timeout: handshake did not complete"):
+		return "quic_timeout"
+	case strings.Contains(message, "tls:"), strings.Contains(message, "CRYPTO_ERROR"):
+		return "tls"
+	default:
+		return "connection"
+	}
+}
 
 // probeOutbound dispatches a test through its private handler without changing
 // the active VPN's outbound manager or exposing the test port.
@@ -50,6 +88,10 @@ type probeResult struct {
 	Host      string `json:"host,omitempty"`
 	Status    string `json:"status"`
 	Millis    int64  `json:"ms,omitempty"`
+	Family    string `json:"family,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"`
+	UDPStatus string `json:"udpStatus,omitempty"`
+	UDPMillis int64  `json:"udpMs,omitempty"`
 }
 
 // ProbeBatch runs a bounded number of independent HTTPS checks and publishes
@@ -70,6 +112,10 @@ func startProbe(raw, scope, id, journal, targetURL string) (*ProbeBatch, error) 
 	state, err := decodeClientState(raw)
 	if err != nil {
 		return nil, err
+	}
+	detailed := scope == "diagnostic"
+	if detailed {
+		scope = "profile"
 	}
 	if (scope != "subscription" && scope != "profile") || id == "" {
 		return nil, errors.New("выберите сервер или подписку")
@@ -115,14 +161,21 @@ func startProbe(raw, scope, id, journal, targetURL string) (*ProbeBatch, error) 
 	if len(targets) == 0 {
 		return nil, errors.New("нет доступных серверов для проверки")
 	}
+	var udpAddr netip.AddrPort
+	if detailed {
+		if len(targets) != 1 || targets[0].node != nil || targets[0].profile.ID != id || targets[0].profile.IsVLESS() {
+			return nil, errors.New("для проверки UDP выберите отдельный сервер Hysteria 2")
+		}
+		udpAddr = netip.AddrPortFrom(netip.MustParseAddr(vpnDNS), 53)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	batch := &ProbeBatch{results: results, cancel: cancel}
 	RecordVPNEvent(journal, "probe_start")
-	go batch.run(ctx, targets, targetURL, journal)
+	go batch.run(ctx, targets, targetURL, journal, udpAddr)
 	return batch, nil
 }
 
-func (b *ProbeBatch) run(ctx context.Context, targets []probeTarget, url, journal string) {
+func (b *ProbeBatch) run(ctx context.Context, targets []probeTarget, url, journal string, udpAddr netip.AddrPort) {
 	jobs := make(chan int)
 	var workers sync.WaitGroup
 	for range min(len(targets), 4) {
@@ -132,15 +185,17 @@ func (b *ProbeBatch) run(ctx context.Context, targets []probeTarget, url, journa
 				b.results[index].Status = "running"
 				b.mu.Unlock()
 				check, cancel := context.WithTimeout(ctx, 7*time.Second)
-				status, ms := targets[index].measure(check, url, nil)
+				result := targets[index].diagnose(check, url, nil, udpAddr, net.DefaultResolver.LookupNetIP)
 				if ctx.Err() != nil {
-					status = "cancelled"
-				} else if check.Err() == context.DeadlineExceeded {
-					status = "timeout"
+					result = probeResult{Status: "cancelled"}
+				} else if check.Err() == context.DeadlineExceeded && result.Status != "ok" && result.Status != "response" {
+					result.Status = "timeout"
 				}
 				cancel()
 				b.mu.Lock()
-				b.results[index].Status, b.results[index].Millis = status, ms
+				prior := b.results[index]
+				result.ProfileID, result.Name, result.Host = prior.ProfileID, prior.Name, prior.Host
+				b.results[index] = result
 				b.mu.Unlock()
 			}
 		})
@@ -184,14 +239,54 @@ func (b *ProbeBatch) Snapshot() string {
 func (b *ProbeBatch) Cancel() { b.cancel() }
 
 func (p probeTarget) measure(ctx context.Context, url string, active *core.Instance) (string, int64) {
+	r := p.diagnose(ctx, url, active, netip.AddrPort{}, net.DefaultResolver.LookupNetIP)
+	return r.Status, r.Millis
+}
+
+func (p probeTarget) diagnose(ctx context.Context, url string, active *core.Instance, udpAddr netip.AddrPort, lookup addressLookup) probeResult {
 	host := p.profile.Host
 	if p.node != nil {
 		host = p.node.Host
 	}
-	ip := vpnResolve(ctx, host)
-	if !ip.IsValid() {
-		return "dns", 0
+	ips := vpnAddresses(ctx, host, lookup)
+	result := probeResult{Status: "dns"}
+	for index, ip := range ips {
+		if ctx.Err() != nil {
+			break
+		}
+		check := ctx
+		if index == 0 && len(ips) > 1 {
+			budget := 3500 * time.Millisecond
+			if deadline, ok := ctx.Deadline(); ok {
+				budget = min(budget, time.Until(deadline)/2)
+			}
+			var cancel context.CancelFunc
+			check, cancel = context.WithTimeout(ctx, budget)
+			defer cancel()
+		}
+		result = p.checkAddress(ctx, check, ip, url, active, udpAddr)
+		result.Attempts = index + 1
+		result.Family = "IPv6"
+		if ip.Is4() {
+			result.Family = "IPv4"
+		}
+		switch result.Status {
+		case "ok":
+			if len(ips) > 1 && ctx.Err() == nil {
+				successfulProbes.remember(host, ip)
+			}
+			return result
+		case "connection", "unreachable", "timeout", "quic_timeout", "mtu":
+			continue
+		default:
+			// A second IP must not hide a TLS, authentication or policy error.
+			return result
+		}
 	}
+	return result
+}
+
+func (p probeTarget) checkAddress(ctx, httpCtx context.Context, ip netip.Addr, url string, active *core.Instance, udpAddr netip.AddrPort) probeResult {
 	tag := probeTag + "-" + rand.Text()
 	var proxySettings map[string]any
 	var err error
@@ -201,19 +296,34 @@ func (p probeTarget) measure(ctx context.Context, url string, active *core.Insta
 		proxySettings, err = profileOutbound(p.profile, ip, tag)
 	}
 	if err != nil {
-		return "configuration", 0
+		return probeResult{Status: "configuration"}
 	}
 	config, err := json.Marshal(map[string]any{
 		"log": map[string]any{"loglevel": "none", "access": "none"}, "outbounds": []any{proxySettings},
 	})
 	if err != nil {
-		return "configuration", 0
+		return probeResult{Status: "configuration"}
 	}
 	dial, closeProbe, err := startProbeOutbound(active, config, tag)
 	if err != nil {
-		return "configuration", 0
+		return probeResult{Status: "configuration"}
 	}
 	defer closeProbe()
+	status, ms := measureHTTP(httpCtx, url, dial)
+	result := probeResult{Status: status, Millis: ms}
+	if udpAddr.IsValid() {
+		result.UDPStatus = "skipped"
+		if status == "ok" || status == "response" {
+			result.UDPStatus, result.UDPMillis = measureUDP(ctx, dial, udpAddr)
+		}
+	}
+	return result
+}
+
+type probeDial func(context.Context, xnet.Destination) (net.Conn, error)
+
+func measureHTTP(ctx context.Context, url string, dial probeDial) (string, int64) {
+	failure := make(probeFailure, 1)
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -221,7 +331,7 @@ func (p probeTarget) measure(ctx context.Context, url string, active *core.Insta
 			if err != nil {
 				return nil, err
 			}
-			return dial(ctx, dest)
+			return dial(session.TrackedConnectionError(ctx, failure), dest)
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -235,7 +345,12 @@ func (p probeTarget) measure(ctx context.Context, url string, active *core.Insta
 	started := time.Now()
 	response, err := client.Do(request)
 	if err != nil {
-		return "connection", 0
+		select {
+		case status := <-failure:
+			return status, 0
+		default:
+			return probeFailureStatus(err), 0
+		}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {

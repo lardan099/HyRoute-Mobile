@@ -120,11 +120,24 @@ private struct RootView: View {
           if !keyboardVisible {
             if client.canApplyVPNChanges || client.restartingVPN {
               ViewThatFits(in: .horizontal) {
-                HStack { Text("Настройки изменились"); Spacer(); reconnectButton }
-                VStack(alignment: .leading, spacing: 8) { Text("Настройки изменились"); reconnectButton }
+                HStack { Text("Изменения VPN ждут применения"); Spacer(); reconnectButton }
+                VStack(alignment: .leading, spacing: 8) { Text("Изменения VPN ждут применения"); reconnectButton }
               }
               .font(.subheadline)
               .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 16).padding(.vertical, 8)
+              .background(HyStyle.canvas)
+            }
+            if tab != .home, let message = client.vpnFailure {
+              HStack(alignment: .top, spacing: 8) {
+                Text(message).font(.subheadline).foregroundStyle(HyStyle.failure)
+                  .fixedSize(horizontal: false, vertical: true)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                Button { client.vpnFailure = nil } label: {
+                  Image(systemName: "xmark").frame(width: 44, height: 44)
+                    .accessibilityLabel("Закрыть сообщение")
+                }
+              }
               .padding(.horizontal, 16).padding(.vertical, 8)
               .background(HyStyle.canvas)
             }
@@ -148,7 +161,7 @@ private struct RootView: View {
       #if targetEnvironment(simulator)
       if previewScreen == "routes-test", await client.loadRoutingFixture() { return }
       if let previewScreen, client.loadLayoutPreview() {
-        if previewScreen == "servers" { tab = .subscriptions }
+        if ["servers", "subscriptions"].contains(previewScreen) { tab = .subscriptions }
         if ["rules", "routing", "chains"].contains(previewScreen) { tab = .rules }
         return
       }
@@ -186,7 +199,7 @@ private struct RootView: View {
   }
 
   private var reconnectButton: some View {
-    Button(client.restartingVPN ? "Переподключаем…" : "Переподключить") {
+    Button(client.restartingVPN ? "Переподключаем…" : "Применить") {
       Task { await client.reconnectVPN() }
     }
     .buttonStyle(.borderedProminent)
@@ -216,10 +229,12 @@ private struct RootView: View {
               .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
           }
           .frame(maxWidth: .infinity, minHeight: 48)
-          .foregroundStyle(tab == item ? HyStyle.ink : HyStyle.muted)
+          .foregroundStyle(tab == item ? HyStyle.accent : HyStyle.muted)
+          .background(tab == item ? HyStyle.accent.opacity(0.10) : .clear,
+                      in: RoundedRectangle(cornerRadius: 12))
           .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HyPress())
         .accessibilityIdentifier("tab-\(item)")
         .accessibilityAddTraits(tab == item ? .isSelected : [])
       }
@@ -257,21 +272,34 @@ struct VPNRecoveryPage: View {
 struct ProfileRow: View {
   let profile: VPNProfile
   var selected = false
+  var status: String?
   @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
-    HStack(spacing: 12) {
-      VStack(alignment: .leading, spacing: 3) {
-        Text(profile.displayTitle).font(.body.weight(selected ? .medium : .regular))
-          .foregroundStyle(HyStyle.ink).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+    HStack(spacing: 9) {
+      HStack(spacing: 4) {
+        Circle().fill(selected ? Color.orange : Color.clear).frame(width: 8, height: 8)
+        if let flag = profile.flag {
+          Text(String(flag)).font(.system(size: 34)).fixedSize()
+            .frame(width: 26, height: 26).clipShape(Circle())
+        } else {
+          Image(systemName: profile.balance == true ? "square.stack.3d.up" : "globe")
+            .font(.system(size: 20)).foregroundStyle(HyStyle.accent).frame(width: 26, height: 26)
+        }
+      }
+      .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(profile.rowTitle).font(.body.weight(selected ? .medium : .regular))
+          .foregroundStyle(HyStyle.ink).lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+          .accessibilityLabel(profile.title)
+        Text(profile.missing == true ? "Сервер недоступен" : profile.serverLabel)
+          .font(.caption2).foregroundStyle(HyStyle.muted)
           .fixedSize(horizontal: false, vertical: true)
-        Text(profile.missing == true ? "Сервер недоступен" : profile.transport)
-          .font(.footnote).foregroundStyle(HyStyle.muted)
-          .fixedSize(horizontal: false, vertical: true)
+        if let status {
+          Text(status).font(.caption).foregroundStyle(HyStyle.muted)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .layoutPriority(1)
-      if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(HyStyle.accent) }
     }
     .frame(minHeight: 44)
     .contentShape(Rectangle())
@@ -298,7 +326,7 @@ struct ProfilePicker: View {
             Label("Основной профиль", systemImage: "star")
           }
         }
-        ForEach((candidates ?? client.state.profiles).filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.host?.localizedCaseInsensitiveContains(query) == true }) { profile in
+        ForEach((candidates ?? client.state.profiles).filter { $0.matches(query) || $0.host?.localizedCaseInsensitiveContains(query) == true }) { profile in
           Button {
             if let select {
               select(profile.id)
@@ -333,21 +361,9 @@ private struct SubscriptionsPage: View {
     let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let visible = client.state.subscriptions.filter { item in
       search.isEmpty || item.name.localizedCaseInsensitiveContains(search) ||
-        item.servers.contains { $0.displayTitle.localizedCaseInsensitiveContains(search) }
+        item.servers.contains { $0.matches(search) }
     }
     return List {
-      Section {
-        NavigationLink {
-          ServerGroupsPage(client: client)
-        } label: {
-          let count = client.state.serverGroups?.count ?? 0
-          HyRow(title: "Группы серверов", symbol: "square.stack.3d.up",
-                detail: count > 0 ? "Групп: \(count)" : nil, disclosure: false)
-        }
-        .accessibilityIdentifier("manage-server-groups")
-        .listRowBackground(HyStyle.surface)
-      }
-
       if client.state.subscriptions.isEmpty {
         Section {
           VStack(alignment: .leading, spacing: 12) {
@@ -363,7 +379,7 @@ private struct SubscriptionsPage: View {
         Text("Серверы и подписки не найдены.").foregroundStyle(HyStyle.muted)
           .listRowBackground(HyStyle.canvas)
       } else {
-        Section("Мои подписки") {
+        Section {
           ForEach(visible) { item in
             NavigationLink {
               SubscriptionPage(
@@ -371,17 +387,36 @@ private struct SubscriptionsPage: View {
                 initialQuery: item.name.localizedCaseInsensitiveContains(search) ? "" : search
               )
             } label: {
-              HyRow(title: item.name, symbol: "link",
-                    detail: "Серверов: \(item.servers.filter { $0.missing != true }.count)", disclosure: false)
+              VStack(alignment: .leading, spacing: 5) {
+                Text(item.name).font(.headline).foregroundStyle(HyStyle.ink)
+                Text("Серверов: \(item.servers.filter { $0.missing != true }.count)")
+                  .font(.footnote).foregroundStyle(HyStyle.muted)
+                if let message = client.refreshIssue(item) {
+                  Text(message).font(.footnote).foregroundStyle(HyStyle.failure)
+                }
+              }
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+              .padding(.vertical, 4)
             }
             .accessibilityIdentifier("subscription-\(item.id)")
             .listRowBackground(HyStyle.surface)
           }
         }
       }
+      Section {
+        NavigationLink {
+          ServerGroupsPage(client: client)
+        } label: {
+          HyRow(title: "Группы серверов", symbol: "square.stack.3d.up", disclosure: false)
+        }
+        .accessibilityIdentifier("manage-server-groups")
+        .listRowBackground(HyStyle.surface)
+      }
     }
     .hyList()
-    .searchable(text: $query, prompt: "Найти сервер или подписку")
+    .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Найти сервер или подписку")
     .navigationTitle("Подписки")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
@@ -415,12 +450,13 @@ struct SubscriptionPage: View {
     if let item = client.state.subscriptions.first(where: { $0.id == id }) {
       let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
       let visible = item.servers.filter { profile in
-        search.isEmpty || profile.displayTitle.localizedCaseInsensitiveContains(search)
+        profile.matches(search)
       }
       ScrollView {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
+          probeControls(item)
           if item.hasMetadata {
-            SubscriptionDetails(item: item)
+            SubscriptionDetails(item: item, showRefreshFailure: false)
           }
           if visible.isEmpty {
             Text(item.servers.isEmpty ? "В подписке пока нет серверов." : "Серверы не найдены.")
@@ -431,35 +467,20 @@ struct SubscriptionPage: View {
               ForEach(visible) { profile in
                 serverRow(profile, in: item)
                 if profile.id != visible.last?.id {
-                  Divider().overlay(HyStyle.stroke).padding(.horizontal, 12)
+                  Divider().overlay(HyStyle.stroke).padding(.leading, 55).padding(.trailing, 12)
                 }
               }
             }
-            .background(HyStyle.surface, in: RoundedRectangle(cornerRadius: 14))
+            .background(HyStyle.surface, in: RoundedRectangle(cornerRadius: 20))
           }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
       }
-      .safeAreaInset(edge: .top, spacing: 0) {
-        probeControls(item)
-      }
       .hyScreen()
       .searchable(text: $query, prompt: "Найти сервер")
       .navigationTitle(item.name)
       .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        if item.canRefresh == true {
-          ToolbarItem(placement: .primaryAction) {
-            Button { Task { await client.refresh(id) } } label: {
-              if client.busy { ProgressView().tint(HyStyle.accent) }
-              else { Label("Обновить подписку", systemImage: "arrow.clockwise") }
-            }
-            .disabled(client.busy || runningHere)
-            .accessibilityIdentifier("subscription-refresh")
-          }
-        }
-      }
     } else {
       Text("Подписка недоступна").foregroundStyle(HyStyle.muted)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -473,28 +494,46 @@ struct SubscriptionPage: View {
       if runningHere {
         ProgressView().tint(HyStyle.accent).accessibilityLabel("Идёт замер задержки")
       }
-      Button {
-        if runningHere { measurements.cancel() }
-        else { measurements.start(item) }
-      } label: {
-        Label(runningHere ? "Остановить" : "Проверить все",
-              systemImage: runningHere ? "stop.circle" : "speedometer")
-          .font(.body.weight(.medium))
-          .foregroundStyle(HyStyle.accent)
-          .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-          .contentShape(Rectangle())
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { subscriptionActions(item, singleLine: true) }
+        VStack(spacing: 8) { subscriptionActions(item, singleLine: false) }
       }
-      .buttonStyle(HyPress())
-      .accessibilityIdentifier("subscription-check-all")
-      .disabled(!runningHere && (client.busy || measurements.request != nil || !item.servers.contains { $0.missing != true }))
+      if let message = client.refreshIssue(item) {
+        Text(message)
+          .font(.subheadline).foregroundStyle(HyStyle.failure)
+          .accessibilityIdentifier("subscription-refresh-error")
+      }
       if measurements.failedSubscription == id {
-        Text("Не удалось выполнить замер").font(.subheadline).foregroundStyle(HyStyle.failure)
+        Text(measurements.failureMessage).font(.subheadline).foregroundStyle(HyStyle.failure)
           .accessibilityIdentifier("subscription-probe-error")
       }
     }
-    .padding(.horizontal, 16)
-    .padding(.vertical, 6)
-    .background(HyStyle.canvas)
+  }
+
+  @ViewBuilder private func subscriptionActions(_ item: Subscription, singleLine: Bool) -> some View {
+    if item.canRefresh == true {
+      Button { Task { await client.refresh(id) } } label: {
+        if client.refreshingSubscription == id { ProgressView().tint(HyStyle.accent) }
+        else {
+          Label("Обновить", systemImage: "arrow.clockwise")
+            .fixedSize(horizontal: singleLine, vertical: true)
+        }
+      }
+      .buttonStyle(HyButton(prominent: false))
+      .disabled(client.busy || runningHere)
+      .accessibilityIdentifier("subscription-refresh")
+    }
+    Button {
+      if runningHere { measurements.cancel() }
+      else { measurements.start(item) }
+    } label: {
+      Label(runningHere ? "Остановить" : "Проверить все",
+            systemImage: runningHere ? "stop.circle" : "speedometer")
+        .fixedSize(horizontal: singleLine, vertical: true)
+    }
+    .buttonStyle(HyButton(prominent: false))
+    .accessibilityIdentifier("subscription-check-all")
+    .disabled(!runningHere && (client.busy || measurements.request != nil || !item.servers.contains { $0.missing != true }))
   }
 
   private func serverRow(_ profile: VPNProfile, in item: Subscription) -> some View {
@@ -507,6 +546,10 @@ struct SubscriptionPage: View {
         .buttonStyle(.plain)
         .disabled(client.busy || profile.missing == true)
         .accessibilityIdentifier("subscription-profile-\(profile.id)")
+        if profile.balance != true, let row = rows.first, row.ms != nil {
+          Text(row.label).font(.caption.monospacedDigit()).foregroundStyle(HyStyle.success)
+            .fixedSize().accessibilityIdentifier("subscription-result-\(profile.id)")
+        }
         if profile.missing != true {
           Button {
             if profile.balance == true { expandedGroups.insert(profile.id) }
@@ -543,14 +586,14 @@ struct SubscriptionPage: View {
         }
         .font(.subheadline)
         .foregroundStyle(HyStyle.muted)
-      } else if let row = rows.first {
+      } else if let row = rows.first, row.ms == nil {
         Text(row.label).font(.subheadline.monospacedDigit())
-          .foregroundStyle(row.ms == nil ? HyStyle.muted : HyStyle.success)
+          .foregroundStyle(HyStyle.muted)
           .accessibilityIdentifier("subscription-result-\(profile.id)")
       }
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 8)
+    .padding(.horizontal, 8)
+    .padding(.vertical, 3)
   }
 }
 
@@ -579,7 +622,6 @@ struct ImportSheet: View {
               .accessibilityIdentifier("import-input")
               .onChange(of: input) { _ in error = nil }
           }
-          .hyCard()
         }
         .padding(16)
       }

@@ -80,6 +80,14 @@ class _ServerGroupEditor extends StatefulWidget {
 
 class _ServerGroupEditorState extends State<_ServerGroupEditor> {
   late final _name = TextEditingController(text: widget.group?.name);
+  late final _threshold = TextEditingController(
+    text: (widget.group?.toleranceMs ?? 50).toString(),
+  );
+  int? get _validThreshold {
+    final value = int.tryParse(_threshold.text);
+    return value != null && value >= 10 && value <= 1000 ? value : null;
+  }
+
   late final _primary = {...?widget.group?.primary}
     ..removeWhere((id) => !widget.servers.any((server) => server.id == id));
   late String _reserve =
@@ -92,6 +100,7 @@ class _ServerGroupEditorState extends State<_ServerGroupEditor> {
   @override
   void dispose() {
     _name.dispose();
+    _threshold.dispose();
     super.dispose();
   }
 
@@ -167,13 +176,43 @@ class _ServerGroupEditorState extends State<_ServerGroupEditor> {
               ? null
               : (value) => setState(() => _reserve = value ?? ''),
         ),
+        if (_primary.length > 1)
+          Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: TextField(
+              controller: _threshold,
+              enabled: !_busy,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Порог переключения',
+                suffixText: 'мс',
+                helperText:
+                    'Переключаться, если выигрыш в задержке больше порога. При отказе сервера порог не учитывается.',
+                helperMaxLines: 5,
+                errorText: _validThreshold == null
+                    ? 'Введите от 10 до 1000 мс.'
+                    : null,
+              ),
+            ),
+          ),
         if (_error case final message?) ListTile(title: Text(message)),
         const SizedBox(height: 16),
         FilledButton(
-          onPressed: _busy || _primary.isEmpty
+          onPressed:
+              _busy ||
+                  _primary.isEmpty ||
+                  (_primary.length > 1 && _validThreshold == null)
               ? null
               : () => _save(
-                  ServerGroup('', _name.text, _primary.toList(), _reserve),
+                  ServerGroup(
+                    '',
+                    _name.text,
+                    _primary.toList(),
+                    _reserve,
+                    toleranceMs: _validThreshold ?? 50,
+                  ),
                 ),
           child: const Text('Сохранить'),
         ),
