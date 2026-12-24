@@ -479,6 +479,8 @@ final class Client: ObservableObject, VPNCommandTarget {
   private func startManualTunnel(_ launch: PreparedVPNLaunch, with session: NETunnelProviderSession) async throws {
     let geodata = launch.geodata
     var options: [String: NSObject] = ["state": launch.state as NSString, "trafficLogging": NSNumber(value: trafficLogging)]
+    let hints = HyRouteProbeHints()
+    if !hints.isEmpty { options["probeHints"] = hints as NSString }
     if geodata.isEmpty {
       try session.startTunnel(options: options)
       return
@@ -670,13 +672,15 @@ final class Client: ObservableObject, VPNCommandTarget {
   func probeHandle(scope: String, id: String) async throws -> ProbeHandle {
     #if targetEnvironment(simulator)
     if ProcessInfo.processInfo.environment["HYROUTE_UI_TEST"] == "1" {
-      let profiles = scope == "profile" ? state.profiles.filter { $0.id == id } :
+      let profiles = scope != "subscription" ? state.profiles.filter { $0.id == id } :
         state.subscriptions.first { $0.id == id }?.servers.filter { $0.missing != true } ?? []
       let handle = ProbeHandle(snapshot: "", scope: scope, id: id, journal: "", session: nil)
       let rows = profiles.flatMap { profile in
         (0..<(profile.balance == true ? 2 : 1)).map { index in
           ProbeSnapshot.Row(profileId: profile.id, name: profile.title, host: "node\(index + 1).example.test",
-                            status: "ok", ms: (scope == "profile" ? 33 : 42) + index)
+                            status: "ok", ms: (scope == "profile" ? 33 : 42) + index,
+                            family: "IPv4", udpStatus: scope == "diagnostic" ? "ok" : nil,
+                            udpMs: scope == "diagnostic" ? 25 : nil)
         }
       }
       handle.simulatorResult = ProbeSnapshot(done: true, results: rows)
@@ -807,7 +811,7 @@ final class Client: ObservableObject, VPNCommandTarget {
       "subscriptions": [{"id":"preview","title":"Серверы","canRefresh":true,"refreshedAt":1795400000,
         "usedBytes":5927054868,"limitBytes":21474836480,"expiresAt":1893456000,"servers":[
         {"id":"auto","name":"Автовыбор","protocol":"vless","balance":true,"balanceStrategy":"leastPing"},
-        {"id":"fi","name":"🇫🇮 Хельсинки · Северный узел | Hysteria 2","protocol":"hysteria2"},
+        {"id":"fi","name":"🇫🇮 Хельсинки · Северный узел | Hysteria 2","protocol":"hysteria2","transportLabel":"HYSTERIA2 / GECKO / UDP"},
         {"id":"nl","name":"🇳🇱 Амстердам · Резервный сервер | VLESS","protocol":"vless"},
         {"id":"jp","name":"🇯🇵 Токио · Восточная Азия | Hysteria 2","protocol":"hysteria2"},
         {"id":"de","name":"🇩🇪 Франкфурт · Основной европейский сервер | VLESS","protocol":"vless"},
@@ -898,7 +902,24 @@ final class Client: ObservableObject, VPNCommandTarget {
   func select(_ id: String, reportError: Bool = true) async -> Bool {
     var next = state.settings
     next.selected = id
-    return await save(next, reportError: reportError)
+    let canSwitch = !preferencesPending && state.selected?.id != id && vpnStatus == .connected &&
+      !restartingVPN && !stoppingVPN && !runningCommand
+    return await save(next, reportError: reportError, switchServer: canSwitch)
+  }
+
+  private func applyServerSelection() async {
+    let revision = stateRevision
+    guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
+          let raw = try? await core.vpnState(), revision == stateRevision,
+          let snapshot = HyRouteRecoveryState(raw), let fingerprint = vpnFingerprint(raw) else { return }
+    let encoder = PropertyListEncoder()
+    encoder.outputFormat = .binary
+    guard let message = try? encoder.encode(SwitchServerCommand(switchServerState: snapshot)),
+          message.count <= SwitchServerCommand.limit,
+          let reply = try? await session.hyRouteMessage(message), reply == Data([1]),
+          session.status == .connected, manager?.connection === session else { return }
+    UserDefaults.standard.set(fingerprint, forKey: "vpnAppliedFingerprint")
+    await checkAppliedSettings()
   }
 
   func saveRouting(_ routing: Routing, reportError: Bool = true) async -> Bool {
@@ -1026,19 +1047,20 @@ final class Client: ObservableObject, VPNCommandTarget {
       (saved != nil && vpnFingerprint(raw) != saved)
   }
 
-  private func save(_ settings: ClientSettings, reportError: Bool = true) async -> Bool {
-    await change("Не удалось сохранить. Проверьте адреса, порты и цепочки профилей.", reportError: reportError) {
+  private func save(_ settings: ClientSettings, reportError: Bool = true, switchServer: Bool = false) async -> Bool {
+    await change("Не удалось сохранить. Проверьте адреса, порты и цепочки профилей.", reportError: reportError, switchServer: switchServer) {
       try await self.core.save(settings)
     }
   }
 
-  private func change(_ failure: String, reportError: Bool = true, _ operation: () async throws -> ClientState) async -> Bool {
+  private func change(_ failure: String, reportError: Bool = true, switchServer: Bool = false, _ operation: () async throws -> ClientState) async -> Bool {
     guard !busy else { return false }
     busy = true
     defer { busy = false }
     do {
       let updated = try await operation()
       await applySettingsChange(updated)
+      if switchServer && preferencesPending { await applyServerSelection() }
       return true
     } catch {
       if reportError { self.error = failure }

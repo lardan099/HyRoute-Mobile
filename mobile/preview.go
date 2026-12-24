@@ -3,7 +3,9 @@ package mobile
 import (
 	"encoding/json"
 	"math"
+	"strings"
 
+	"github.com/lardan099/hyroute-mobile/internal/hysteria"
 	"github.com/lardan099/hyroute-mobile/internal/subscription"
 )
 
@@ -34,9 +36,35 @@ type serverPreview struct {
 	Name            string `json:"name"`
 	Host            string `json:"host,omitempty"`
 	Protocol        string `json:"protocol,omitempty"`
+	TransportLabel  string `json:"transportLabel,omitempty"`
 	Balance         bool   `json:"balance,omitempty"`
 	BalanceStrategy string `json:"balanceStrategy,omitempty"`
 	Missing         bool   `json:"missing,omitempty"`
+}
+
+// Only expose transport names, never the obfuscation or TLS settings.
+func transportLabel(server hysteria.Profile) string {
+	if server.Balance != nil {
+		return ""
+	}
+	if !server.IsVLESS() {
+		switch strings.ToLower(server.Obfs.Type) {
+		case "gecko":
+			return "HYSTERIA2 / GECKO / UDP"
+		case "salamander":
+			return "HYSTERIA2 / SALAMANDER / UDP"
+		}
+		return "HYSTERIA2 / UDP"
+	}
+	parts := []string{"VLESS"}
+	if security := server.VLESS.Security; security != "" {
+		parts = append(parts, strings.ToUpper(security))
+	}
+	network := server.VLESS.Network
+	if network == "" {
+		network = "tcp"
+	}
+	return strings.Join(append(parts, strings.ToUpper(network)), " / ")
 }
 
 type subscriptionPreview struct {
@@ -78,12 +106,13 @@ func previewSubscription(id string, imported importedSubscription) subscriptionP
 	}
 	for _, server := range imported.Servers {
 		item := serverPreview{
-			ID:       server.ID,
-			Name:     server.Name,
-			Host:     server.Host,
-			Protocol: server.Protocol,
-			Balance:  server.Balance != nil,
-			Missing:  server.Missing,
+			ID:             server.ID,
+			Name:           server.Name,
+			Host:           server.Host,
+			Protocol:       server.Protocol,
+			TransportLabel: transportLabel(server),
+			Balance:        server.Balance != nil,
+			Missing:        server.Missing,
 		}
 		if server.Balance != nil {
 			item.BalanceStrategy = server.Balance.StrategyName()

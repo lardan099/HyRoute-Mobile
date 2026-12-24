@@ -43,6 +43,7 @@ private struct ServerGroupEditor: View {
   @State private var name: String
   @State private var primary: Set<String>
   @State private var reserve: String
+  @State private var threshold: String
   @State private var error: String?
   @State private var confirmingDelete = false
   @State private var query = ""
@@ -55,6 +56,12 @@ private struct ServerGroupEditor: View {
     _name = State(initialValue: group?.name ?? "")
     _primary = State(initialValue: Set(group?.primary ?? []).intersection(servers.map(\.id)))
     _reserve = State(initialValue: servers.contains { $0.id == group?.reserve } ? group?.reserve ?? "" : "")
+    _threshold = State(initialValue: String(group?.switchThreshold ?? 50))
+  }
+
+  private var validThreshold: Int? {
+    guard let value = Int(threshold), (10...1000).contains(value) else { return nil }
+    return value
   }
 
   var body: some View {
@@ -81,6 +88,27 @@ private struct ServerGroupEditor: View {
         Text("Без резерва").tag("")
         ForEach(servers.filter { !primary.contains($0.id) }) { Text($0.title).tag($0.id) }
       }
+      if primary.count > 1 {
+        Section {
+          HStack {
+            Text("Порог переключения")
+            Spacer()
+            TextField("50", text: $threshold)
+              .keyboardType(.numberPad)
+              .multilineTextAlignment(.trailing)
+              .frame(width: 64)
+              .accessibilityLabel("Порог переключения в миллисекундах")
+              .accessibilityIdentifier("server-group-tolerance")
+            Text("мс")
+          }
+        } footer: {
+          if validThreshold == nil {
+            Text("Введите от 10 до 1000 мс.").foregroundStyle(HyStyle.failure)
+          } else {
+            Text("Переключаться, если выигрыш в задержке больше порога. При отказе сервера порог не учитывается.")
+          }
+        }
+      }
       if let error { Text(error).foregroundStyle(HyStyle.failure) }
       if !id.isEmpty {
         Button("Удалить группу", role: .destructive) { confirmingDelete = true }
@@ -99,9 +127,10 @@ private struct ServerGroupEditor: View {
       ToolbarItem(placement: .confirmationAction) {
         Button("Сохранить") {
           let selected = servers.map(\.id).filter { primary.contains($0) }
-          Task { await save(ServerGroup(name: name, primary: selected, reserve: reserve)) }
+          Task { await save(ServerGroup(name: name, primary: selected, reserve: reserve, toleranceMs: validThreshold)) }
         }
-        .disabled(client.busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || primary.isEmpty)
+        .disabled(client.busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || primary.isEmpty ||
+                  (primary.count > 1 && validThreshold == nil))
         .accessibilityIdentifier("server-group-save")
       }
     }

@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -54,7 +55,12 @@ func TestVPNRoutesThroughEmbeddedVLESSBalance(t *testing.T) {
 		},
 	}}}}
 	raw := encodeNetworkTestState(t, state)
-	updated, err := ChangeServerGroup(raw, "", `{"name":"Group","primary":["primary"],"reserve":"reserve"}`)
+	for _, invalid := range []int{9, 1001, -1} {
+		if _, err := ChangeServerGroup(raw, "", fmt.Sprintf(`{"name":"Group","primary":["primary"],"toleranceMs":%d}`, invalid)); err == nil {
+			t.Fatalf("accepted invalid tolerance %d", invalid)
+		}
+	}
+	updated, err := ChangeServerGroup(raw, "", `{"name":"Group","primary":["primary"],"reserve":"reserve","toleranceMs":120}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +76,10 @@ func TestVPNRoutesThroughEmbeddedVLESSBalance(t *testing.T) {
 	recovery, err := VPNRecoveryState(raw)
 	if err != nil || strings.Contains(recovery, "example.test/secret") {
 		t.Fatalf("recovery must omit subscription URL: %v", err)
+	}
+	recovered, err := decodeClientState(recovery)
+	if err != nil || len(recovered.ServerGroups) != 1 || recovered.ServerGroups[0].ToleranceMS != 120 {
+		t.Fatal("group tolerance lost during recovery")
 	}
 	assertVPNStateRoundTrip(t, recovery, endpoint.URL)
 
@@ -177,6 +187,36 @@ func TestIOSRejectsCycleThroughGroupMember(t *testing.T) {
 	}
 }
 
+func TestHysteriaMaskFromLink(t *testing.T) {
+	for _, test := range []struct{ query, size string }{
+		{"obfs=salamander&obfs-password=test-mask", ""},
+		{"obfs=gecko&obfs-password=test-mask", "512-1200"},
+		{`fm={"udp":[{"type":"salamander","settings":{"packetSize":"600-1100","password":"test-mask"}}]}`, "600-1100"},
+	} {
+		profile, _, err := hysteria.ParseURI("hy2://test@127.0.0.1:443?" + test.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := profileOutbound(profile, netip.MustParseAddr("127.0.0.1"), "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := out["streamSettings"].(map[string]any)
+		finalMask := stream["finalmask"].(map[string]any)
+		quic := finalMask["quicParams"].(map[string]any)
+		if quic["disableChromeParrot"] != true || quic["disablePathMTUDiscovery"] != true {
+			t.Fatalf("unexpected mobile QUIC configuration for %s", test.query)
+		}
+		mask := finalMask["udp"].([]any)[0].(map[string]any)
+		settings := mask["settings"].(map[string]any)
+		size, present := settings["packetSize"]
+		if mask["type"] != "salamander" || settings["password"] != "test-mask" ||
+			present != (test.size != "") || present && size != test.size {
+			t.Fatalf("unexpected mask for %s", test.query)
+		}
+	}
+}
+
 func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 	const auth = "local-hysteria-test"
 	response := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -191,25 +231,128 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := socket.LocalAddr().(*net.UDPAddr).Port
-	_ = socket.Close()
-	serverConfig := fmt.Sprintf(`{"log":{"loglevel":"none","access":"none"},
+	startServer := func(t *testing.T, mask string, redirect ...string) int {
+		t.Helper()
+		socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := socket.LocalAddr().(*net.UDPAddr).Port
+		_ = socket.Close()
+		serverConfig := fmt.Sprintf(`{"log":{"loglevel":"none","access":"none"},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"hysteria",
 		  "settings":{"version":2,"clients":[{"auth":%q}]},
 		  "streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2},
-		  "tlsSettings":{"alpn":["h3"],"certificates":[{"certificate":[%q],"key":[%q]}]}}}],
+		  "finalmask":{"udp":[%s]},"tlsSettings":{"alpn":["h3"],"certificates":[{"certificate":[%q],"key":[%q]}]}}}],
 		"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}]}`,
-		port, auth, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}),
-		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
-	startVPNTestServer(t, serverConfig)
+			port, auth, mask, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}),
+			pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+		if len(redirect) != 0 {
+			serverConfig = strings.Replace(serverConfig, `"finalRules"`, fmt.Sprintf(`"redirect":%q,"finalRules"`, redirect[0]), 1)
+		}
+		startVPNTestServer(t, serverConfig)
+		return port
+	}
+	port := startServer(t, "")
 	exit := hysteria.Profile{ID: "hy2", Name: "Hysteria test", Host: "127.0.0.1",
 		Ports: fmt.Sprint(port), Auth: auth, TLS: hysteria.TLS{PinSHA256: fmt.Sprintf("%x", sha256.Sum256(cert.Certificate[0]))},
 	}
 	t.Run("Single", func(t *testing.T) { assertVPNRoundTrip(t, exit, endpoint.URL) })
+	t.Run("MaskedPortRange", func(t *testing.T) {
+		for _, mode := range []string{"gecko", "salamander"} {
+			t.Run(mode, func(t *testing.T) {
+				settings := `"password":"test-mask"`
+				if mode == "gecko" {
+					settings += `,"packetSize":"512-1200"`
+				}
+				port := startServer(t, `{"type":"salamander","settings":{`+settings+`}}`)
+				dest := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
+				a, _ := stallableUDPRelay(t, dest, 0)
+				b, _ := stallableUDPRelay(t, dest, 0)
+				link := fmt.Sprintf("hy2://%s@127.0.0.1:%d?mport=%d,%d&mportHopInt=5&obfs=%s&obfs-password=test-mask&pinSHA256=%s#Test", auth, a.Port(), a.Port(), b.Port(), mode, exit.TLS.PinSHA256)
+				raw, err := AddClientSubscription("", link, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertVPNStateRoundTrip(t, raw, endpoint.URL)
+			})
+		}
+	})
+	t.Run("GeckoPortRecovery", func(t *testing.T) {
+		port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`)
+		server := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
+		for _, initial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("silentInitial=%v", initial), func(t *testing.T) {
+				testGeckoPortRecovery(t, server, exit, endpoint.URL, initial)
+			})
+		}
+	})
+	t.Run("GeckoDatagrams", func(t *testing.T) {
+		for _, android := range []bool{false, true} {
+			t.Run(fmt.Sprintf("android=%v", android), func(t *testing.T) {
+				echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer echo.Close()
+				go func() {
+					packet := make([]byte, 65535)
+					for {
+						n, from, err := echo.ReadFromUDPAddrPort(packet)
+						if err != nil {
+							return
+						}
+						if _, err := echo.WriteToUDPAddrPort(packet[:n], from); err != nil {
+							return
+						}
+					}
+				}()
+				port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`, echo.LocalAddr().String())
+				relay, _ := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), 1232)
+				raw, err := AddClientSubscription("", fmt.Sprintf("hy2://%s@127.0.0.1:%d?obfs=gecko&obfs-password=test-mask&pinSHA256=%s#UDP", auth, relay.Port(), exit.TLS.PinSHA256), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertGeckoDatagrams(t, raw, android)
+			})
+		}
+	})
+	t.Run("LiveSwitchGecko", func(t *testing.T) {
+		second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("gecko"))
+		}))
+		defer second.Close()
+		gecko := exit
+		gecko.ID, gecko.Name = "gecko", "Gecko live"
+		gecko.Obfs = hysteria.Obfs{Type: "gecko", Password: "test-mask"}
+		gecko.Ports = fmt.Sprint(startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`, second.Listener.Addr().String()))
+		for _, android := range []bool{false, true} {
+			t.Run(fmt.Sprintf("android=%v", android), func(t *testing.T) {
+				testLiveSwitch(t, android, exit, gecko, endpoint.URL)
+			})
+		}
+	})
+	t.Run("Gecko", func(t *testing.T) {
+		geckoPort := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`)
+		// 1280-byte path MTU minus IPv6 and UDP headers. A small request
+		// can succeed even when every full-size data packet is dropped.
+		relay, _ := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(geckoPort)), 1232)
+		raw, err := AddClientSubscription("", fmt.Sprintf("hy2://%s@127.0.0.1:%d?obfs=gecko&obfs-password=test-mask&pinSHA256=%s#Test", auth, relay.Port(), exit.TLS.PinSHA256), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertVPNStateRoundTrip(t, raw, endpoint.URL+"/"+strings.Repeat("a", 4096))
+		t.Run("Diagnostic", func(t *testing.T) { testGeckoDiagnostic(t, raw) })
+		badPin := exit
+		badPin.Ports = fmt.Sprint(relay.Port())
+		badPin.Obfs = hysteria.Obfs{Type: "gecko", Password: "test-mask"}
+		badPin.TLS.PinSHA256 = strings.Repeat("01", 32)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if status, _ := (probeTarget{profile: badPin}).measure(ctx, endpoint.URL, nil); status != "certificate" {
+			t.Fatalf("Gecko probe with incorrect certificate pin returned %q", status)
+		}
+	})
 	t.Run("ViaVisionUDP443", func(t *testing.T) {
 		const credential = "00000000-0000-4000-8000-000000000003"
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -307,7 +450,7 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 			t.Fatalf("want correlated route and actual reserve without credentials: %s", trace)
 		}
 		t.Run("RecoverStalledUDP", func(t *testing.T) {
-			relay, stall := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)))
+			relay, stall := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), 0)
 			state.Subscriptions[0].Snapshot.Servers[0].Ports = fmt.Sprint(relay.Port())
 			testVPNChainRecovery(t, encodeNetworkTestState(t, state), endpoint.URL, stall)
 		})
@@ -316,7 +459,7 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 
 // The relay drops packets from the original Hysteria UDP socket but still
 // serves a fresh socket after recovery.
-func stallableUDPRelay(t *testing.T, server netip.AddrPort) (netip.AddrPort, func()) {
+func stallableUDPRelay(t *testing.T, server netip.AddrPort, maxUpload int) (netip.AddrPort, func()) {
 	t.Helper()
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -339,7 +482,7 @@ func stallableUDPRelay(t *testing.T, server netip.AddrPort) (netip.AddrPort, fun
 				if client.IsValid() && client != old {
 					_, _ = conn.WriteToUDPAddrPort(data[:n], client)
 				}
-			} else if from != old {
+			} else if from != old && (maxUpload == 0 || n <= maxUpload) {
 				client = from
 				_, _ = conn.WriteToUDPAddrPort(data[:n], server)
 			}
@@ -457,6 +600,138 @@ func testVPNChainRecovery(t *testing.T, raw, endpoint string, stall func()) {
 func vpnResolveForTest(_ context.Context, host string) netip.Addr {
 	ip, _ := netip.ParseAddr(host)
 	return ip
+}
+
+func assertGeckoDatagrams(t *testing.T, raw string, android bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	plan, err := NewVPNPlan(raw, android)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := plan.configuration(ctx, false, vpnResolveForTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := cfg.start(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	// Only the server knows the actual echo port. A direct dial cannot pass.
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "hyroute-tun"})
+	conn, err := core.Dial(ctx, engine, xnet.UDPDestination(xnet.ParseAddress("127.0.0.1"), 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Xray's virtual connection ignores SetDeadline.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	buf := make([]byte, 4096)
+	for _, size := range []int{32, 512, 1024, 1200, 1400} {
+		want := make([]byte, size)
+		for i := range want {
+			want[i] = byte(i + size/32)
+		}
+		if n, err := conn.Write(want); err != nil || n != size {
+			t.Fatalf("Gecko UDP write %d: n=%d err=%v", size, n, err)
+		}
+		n, err := conn.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("Gecko UDP echo %d: n=%d err=%v ctx=%v", size, n, err, ctx.Err())
+		}
+	}
+}
+
+func testLiveSwitch(t *testing.T, android bool, a, b hysteria.Profile, url string) {
+	state := clientState{Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: []hysteria.Profile{a, b}}}}, Settings: clientSettings{Selected: a.ID}}
+	plan, err := NewVPNPlan(encodeNetworkTestState(t, state), android)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := plan.configuration(t.Context(), false, vpnResolveForTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	engine, err := cfg.start(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &VPNSession{instance: engine, ctx: ctx, cancel: cancel, traffic: cfg.traffic}
+	vpnRuntime.Lock()
+	if vpnRuntime.session != nil {
+		vpnRuntime.Unlock()
+		_ = engine.Close()
+		t.Fatal("unexpected active tunnel")
+	}
+	vpnRuntime.session = s
+	vpnRuntime.Unlock()
+	defer s.Stop()
+	if !android {
+		s.SetTrafficLogging(true)
+	}
+	var connections atomic.Uint32
+	client := func() *http.Client {
+		tr := &http.Transport{DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+			dest, err := xnet.ParseDestination("tcp:" + address)
+			if err != nil {
+				return nil, err
+			}
+			ctx = xctx.ContextWithID(ctx, xctx.ID(connections.Add(1)))
+			return core.Dial(session.ContextWithInbound(ctx, &session.Inbound{Tag: "hyroute-tun"}), engine, dest)
+		}}
+		t.Cleanup(tr.CloseIdleConnections)
+		return &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	}
+	check := func(c *http.Client, want string) {
+		t.Helper()
+		resp, err := c.Get(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || string(data) != want {
+			t.Fatalf("got %q (%v), want %q", data, err, want)
+		}
+	}
+	first := client()
+	check(first, "hyroute-vpn-test")
+	state.Settings.Selected = b.ID
+	state.Settings.Routing = json.RawMessage(`{"defaultAction":"direct"}`)
+	if SwitchVPNServer(encodeNetworkTestState(t, state)) {
+		t.Fatal("accepted routing changes")
+	}
+	state.Settings.Routing = json.RawMessage(`{"defaultAction":"tunnel","rules":[],"viaProfiles":{}}`)
+	if !SwitchVPNServer(encodeNetworkTestState(t, state)) {
+		t.Fatal("selection rejected")
+	}
+	check(first, "hyroute-vpn-test")
+	if connections.Load() != 1 {
+		t.Fatal("original TCP connection replaced")
+	}
+	second := client()
+	check(second, "gecko")
+	if !android && !strings.Contains(s.TrafficEvents(), b.Name) {
+		t.Fatal("missing journal label")
+	}
+	state.Settings.Selected = "missing"
+	if SwitchVPNServer(encodeNetworkTestState(t, state)) {
+		t.Fatal("accepted missing server")
+	}
+	state.Settings.Selected = a.ID
+	if !SwitchVPNServer(encodeNetworkTestState(t, state)) {
+		t.Fatal("could not restore A")
+	}
+	check(second, "gecko")
+	check(client(), "hyroute-vpn-test")
+	if connections.Load() != 3 {
+		t.Fatal("unexpected redial")
+	}
 }
 
 func startVPNTestServer(t *testing.T, raw string) {

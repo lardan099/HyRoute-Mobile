@@ -8,6 +8,7 @@ import 'diagnostics.dart';
 import 'editors.dart';
 import 'network_tools.dart';
 import 'routing_tools.dart';
+import 'server_row.dart';
 import 'theme.dart';
 
 class Home extends StatefulWidget {
@@ -53,6 +54,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   final _sortLatency = <String>{};
   final _latencies = <String, List<Map<String, dynamic>>>{};
   final _expandedProbeGroups = <String>{};
+  final _probeRevision = ValueNotifier<int>(0);
   ({String subscription, String? server})? _inlineProbe;
   String? _probeError;
   String? _refreshingSubscription;
@@ -77,6 +79,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Future<void> _checkLatency(
     Subscription subscription, {
     Server? server,
+    bool diagnostic = false,
   }) async {
     final core = _diagnostics;
     if (core == null) return;
@@ -96,10 +99,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       _cancelInlineProbe = false;
       _probeError = null;
     });
+    _probeRevision.value++;
     try {
       await pollProbe(
         core,
-        server == null ? 'subscription' : 'profile',
+        server == null
+            ? 'subscription'
+            : (diagnostic ? 'diagnostic' : 'profile'),
         server?.id ?? subscription.id,
         active: () => mounted && !_cancelInlineProbe,
         report: (snapshot) {
@@ -110,6 +116,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             }
           }
           setState(() => _latencies.addAll(rows));
+          _probeRevision.value++;
         },
       );
     } on Exception {
@@ -139,6 +146,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           }
           _inlineProbe = null;
         });
+        _probeRevision.value++;
       }
     }
   }
@@ -169,6 +177,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _probeRevision.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _maintenanceTimer?.cancel();
     _vpnTimer?.cancel();
@@ -465,6 +474,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     bool inline = false,
   }) async {
     if (_validating || _importing) return 'Дождитесь завершения загрузки.';
+    final canSwitch =
+        selected != null &&
+        selected != _selected &&
+        !_pendingReconnect &&
+        !_changingVpn &&
+        _vpnStatus == 'on';
     final next = ClientSettings(
       rules: rules ?? _rules,
       defaultAction: defaultAction ?? _defaultAction,
@@ -479,6 +494,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     setState(() => _validating = true);
     try {
       await widget.core.saveSettings(next);
+      var switched = false;
+      final control = widget.core;
+      if (canSwitch && control is LiveServerControl) {
+        try {
+          switched = await (control as LiveServerControl).switchVPNServer();
+        } on PlatformException {
+          // Keep the saved selection pending until the next VPN start.
+        } on MissingPluginException {
+          // Older builds still support a normal reconnect.
+        }
+      }
       if (mounted) {
         setState(
           () => _restore(
@@ -491,7 +517,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ),
           ),
         );
-        if (_vpnStatus == 'on') setState(() => _pendingReconnect = true);
+        if (_vpnStatus == 'on') setState(() => _pendingReconnect = !switched);
       }
       return null;
     } on PlatformException catch (error) {
@@ -886,7 +912,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     ),
                   ),
                   subtitle: Text(
-                    selected.protocol,
+                    selected.serverLabel,
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: connectionDetail,
                     ),
@@ -946,6 +972,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
     return Card(
       clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -954,21 +981,52 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               Expanded(
                 child: ListTile(
                   key: ValueKey('home-subscription-${item.id}'),
-                  contentPadding: const EdgeInsets.only(left: 12),
-                  trailing: Icon(
-                    expanded ? Icons.expand_less : Icons.expand_more,
-                    size: 20,
+                  contentPadding: const EdgeInsets.only(left: 20),
+                  minTileHeight: 52,
+                  minLeadingWidth: 26,
+                  horizontalTitleGap: 9,
+                  dense: true,
+                  minVerticalPadding: 4,
+                  leading: Icon(
+                    expanded ? Icons.expand_more : Icons.chevron_right,
+                    color: Theme.of(context).colorScheme.primary,
                   ),
                   title: Text(
                     item.title.isEmpty ? 'Импортированные серверы' : item.title,
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
-                  subtitle: Text('Доступно ${servers.length}'),
+                  subtitle: Text(
+                    _subscriptionDate(item) ?? 'Доступно ${servers.length}',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontWeight: FontWeight.normal,
+                    ),
+                  ),
                   onTap: () => setState(
                     () => _expandedSubscriptions[item.id] = !expanded,
                   ),
                 ),
               ),
+              if (expanded && hasLatency)
+                IconButton(
+                  tooltip: 'Сначала быстрые',
+                  isSelected: sort,
+                  icon: const Icon(Icons.sort_rounded),
+                  style: IconButton.styleFrom(
+                    backgroundColor: sort
+                        ? Theme.of(context).colorScheme.primaryContainer
+                        : null,
+                  ),
+                  onPressed: probing
+                      ? null
+                      : () => setState(() {
+                          if (sort) {
+                            _sortLatency.remove(item.id);
+                          } else {
+                            _sortLatency.add(item.id);
+                          }
+                        }),
+                ),
               if (item.canRefresh)
                 IconButton(
                   tooltip: 'Обновить подписку',
@@ -1006,38 +1064,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           if (_refreshError(item) case final String message)
             _inlineError(message),
           if (expanded) ...[
-            const Divider(height: 1),
+            const Divider(height: 1, indent: 55, endIndent: 16),
             if (_probeError == item.id)
               _inlineError('Не удалось измерить задержку'),
-            SubscriptionDetails(
-              subscription: item,
-              compact: true,
-              showRefreshFailure: false,
-            ),
-            if (hasLatency)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilterChip(
-                    selected: sort,
-                    label: const Text('Сначала быстрые'),
-                    onSelected: probing
-                        ? null
-                        : (selected) => setState(() {
-                            if (selected) {
-                              _sortLatency.add(item.id);
-                            } else {
-                              _sortLatency.remove(item.id);
-                            }
-                          }),
-                  ),
-                ),
+            if (item.usedBytes != null ||
+                item.limitBytes != null ||
+                item.expiresAt != null)
+              SubscriptionDetails(
+                subscription: item,
+                compact: true,
+                showRefreshFailure: false,
               ),
             for (final (index, server) in servers.indexed) ...[
               if (index > 0)
-                const Divider(height: 1, indent: 16, endIndent: 16),
-              _homeServer(server),
+                const Divider(height: 1, indent: 55, endIndent: 16),
+              _serverRow(item, server, home: true),
             ],
           ],
         ],
@@ -1045,37 +1086,156 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     );
   }
 
-  Widget _homeServer(Server server) {
+  String? _subscriptionDate(Subscription item) {
+    final epoch = item.refreshedAt;
+    if (epoch == null || epoch <= 0) return null;
+    final date = DateTime.fromMillisecondsSinceEpoch(epoch * 1000);
+    return date.toIso8601String().substring(0, 19).replaceFirst('T', ' ');
+  }
+
+  Widget _serverRow(Subscription item, Server server, {bool home = false}) {
     final ms = _latency(server.id);
     final row = _latencies[server.id]?.firstOrNull;
-    final delay = ms != null
-        ? '$ms мс'
-        : (row == null ? null : probeRowLabel(row));
-    final selected = server.id == _selected;
-    final colors = Theme.of(context).colorScheme;
-    return ListTile(
-      key: ValueKey('home-server-${server.id}'),
-      visualDensity: VisualDensity.compact,
-      selected: selected,
-      selectedTileColor: colors.primary.withValues(alpha: 0.08),
-      title: Text(server.name),
-      subtitle: Text(
-        [server.protocol, ?delay].join(' · '),
-        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
-      ),
-      trailing: !selected
-          ? null
-          : Icon(
-              Icons.check_rounded,
-              size: 18,
-              color: colors.primary,
-              semanticLabel: 'Выбран',
-            ),
-      onTap: _importing || _validating
+    final status = ms == null && row != null ? probeRowLabel(row) : null;
+    final running = _inlineProbe == (subscription: item.id, server: server.id);
+    final label = running
+        ? 'Остановить замер'
+        : server.balance
+        ? 'Проверить узлы группы'
+        : 'Проверить задержку';
+    final canProbe = _diagnostics != null && !server.missing;
+    final VoidCallback? probe =
+        canProbe &&
+            ((_inlineProbe == null && !_importing && !_validating) ||
+                (running && !_cancelInlineProbe))
+        ? () => _checkLatency(item, server: server)
+        : null;
+    return ServerRow(
+      key: ValueKey('${home ? "home" : "subscription"}-server-${server.id}'),
+      server: server,
+      selected: server.id == _selected,
+      latency: ms,
+      status: status,
+      onTap: server.missing || _importing || _validating
           ? null
           : () => _saveSettings(selected: server.id),
+      action: !home && canProbe
+          ? IconButton(
+              icon: Icon(running ? Icons.stop_circle_outlined : Icons.speed),
+              tooltip: label,
+              onPressed: probe,
+            )
+          : IconButton(
+              icon: Icon(
+                Icons.info_outline,
+                color: Theme.of(context).colorScheme.primary,
+                size: 20,
+              ),
+              tooltip: 'Сведения о сервере',
+              onPressed: () => showModalBottomSheet<void>(
+                context: context,
+                showDragHandle: true,
+                useSafeArea: true,
+                builder: (context) => ValueListenableBuilder<int>(
+                  valueListenable: _probeRevision,
+                  builder: (context, _, _) {
+                    final latest = _latencies[server.id]?.firstOrNull;
+                    final busy = _inlineProbe != null;
+                    final checking =
+                        _inlineProbe ==
+                        (subscription: item.id, server: server.id);
+                    return SafeArea(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              server.name,
+                              style: Theme.of(context).textTheme.titleLarge,
+                            ),
+                            Text(server.serverLabel),
+                            if (server.host.isNotEmpty)
+                              SelectableText(server.host),
+                            if (latest != null) ...[
+                              const SizedBox(height: 12),
+                              Text('HTTPS · ${probeRowLabel(latest)}'),
+                              if (probeUDPLabel(latest) case final String udp)
+                                Text('UDP · DNS · $udp'),
+                              if (!server.balance)
+                                if (latest['family'] case final String family)
+                                  Text(
+                                    latest['attempts'] == 2
+                                        ? '$family · вторая попытка'
+                                        : family,
+                                  ),
+                            ],
+                            if (canProbe) ...[
+                              const SizedBox(height: 16),
+                              FilledButton.tonalIcon(
+                                icon: Icon(
+                                  checking
+                                      ? Icons.stop_circle_outlined
+                                      : Icons.speed,
+                                ),
+                                label: Text(
+                                  checking
+                                      ? 'Остановить'
+                                      : server.balance
+                                      ? 'Проверить узлы группы'
+                                      : 'Проверить задержку',
+                                ),
+                                onPressed:
+                                    busy && !checking ||
+                                        _validating ||
+                                        _importing
+                                    ? null
+                                    : () {
+                                        Navigator.pop(context);
+                                        _checkLatency(item, server: server);
+                                      },
+                              ),
+                              if (!server.balance &&
+                                  server.protocol == 'Hysteria 2') ...[
+                                OutlinedButton.icon(
+                                  onPressed:
+                                      busy && !checking ||
+                                          _validating ||
+                                          _importing
+                                      ? null
+                                      : () => _checkLatency(
+                                          item,
+                                          server: server,
+                                          diagnostic: true,
+                                        ),
+                                  icon: Icon(
+                                    checking
+                                        ? Icons.stop_circle_outlined
+                                        : Icons.network_check,
+                                  ),
+                                  label: Text(
+                                    checking
+                                        ? 'Остановить проверку'
+                                        : 'Проверить HTTPS и UDP',
+                                  ),
+                                ),
+                                if (_probeError == item.id)
+                                  const Text('Не удалось выполнить замер.'),
+                                Text(
+                                  'После ответа HTTPS отправим через этот сервер тестовый DNS-запрос к 1.1.1.1. Настройки VPN не изменятся.',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
     );
   }
 
@@ -1173,11 +1333,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       (item) =>
           query.isEmpty ||
           item.title.toLowerCase().contains(query) ||
-          item.servers.any(
-            (server) =>
-                server.name.toLowerCase().contains(query) ||
-                server.protocol.toLowerCase().contains(query),
-          ),
+          item.servers.any((server) => server.matches(query)),
     );
     return [
       if (_subscriptions.isNotEmpty)
@@ -1236,8 +1392,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           (server) =>
               query.isEmpty ||
               subscription.title.toLowerCase().contains(query) ||
-              server.name.toLowerCase().contains(query) ||
-              server.protocol.toLowerCase().contains(query),
+              server.matches(query),
         )
         .toList();
     final title = subscription.title.isEmpty
@@ -1261,6 +1416,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         : null;
     return Card(
       clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1351,7 +1507,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 child: Text('В подписке пока нет серверов.'),
               ),
             for (final server in servers) ...[
-              const Divider(height: 1, indent: 16, endIndent: 16),
+              const Divider(height: 1, indent: 55, endIndent: 16),
               _subscriptionServer(subscription, server),
             ],
           ],
@@ -1361,52 +1517,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Widget _subscriptionServer(Subscription subscription, Server server) {
-    final running =
-        _inlineProbe == (subscription: subscription.id, server: server.id);
     final rows = _latencies[server.id] ?? const [];
-    final delay = _latency(server.id);
-    final status = delay == null
-        ? (rows.isEmpty ? null : probeRowLabel(rows.first))
-        : '$delay мс';
     return Column(
       children: [
-        ListTile(
-          title: Text(server.name),
-          subtitle: Text(
-            [
-              server.protocol,
-              if (server.host.isNotEmpty) server.host,
-              ?status,
-            ].join(' · '),
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (server.id == _selected)
-                const Icon(Icons.check_rounded, semanticLabel: 'Выбран'),
-              if (_diagnostics != null && !server.missing)
-                IconButton(
-                  icon: Icon(
-                    running ? Icons.stop_circle_outlined : Icons.speed,
-                  ),
-                  tooltip: running
-                      ? 'Остановить замер'
-                      : server.balance
-                      ? 'Проверить узлы группы'
-                      : 'Проверить задержку',
-                  onPressed:
-                      (_inlineProbe == null && !_importing && !_validating) ||
-                          (running && !_cancelInlineProbe)
-                      ? () => _checkLatency(subscription, server: server)
-                      : null,
-                ),
-            ],
-          ),
-          enabled: !server.missing,
-          onTap: server.missing || _importing || _validating
-              ? null
-              : () => _saveSettings(selected: server.id),
-        ),
+        _serverRow(subscription, server),
         if (server.balance && rows.isNotEmpty)
           ExpansionTile(
             key: PageStorageKey(('probe-nodes', server.id)),
@@ -1634,7 +1748,7 @@ class _ProfilePickerState extends State<_ProfilePicker> {
     final matches = widget.servers
         .where(
           (server) =>
-              server.name.toLowerCase().contains(_query) ||
+              server.matches(_query) ||
               server.host.toLowerCase().contains(_query),
         )
         .toList(growable: false);
@@ -1679,13 +1793,9 @@ class _ProfilePickerState extends State<_ProfilePicker> {
                         itemCount: matches.length,
                         itemBuilder: (context, index) {
                           final server = matches[index];
-                          return ListTile(
-                            title: Text(server.name),
-                            subtitle: Text(server.protocol),
+                          return ServerRow(
+                            server: server,
                             selected: server.id == widget.selected,
-                            trailing: server.id == widget.selected
-                                ? const Icon(Icons.check_rounded)
-                                : null,
                             onTap: () => Navigator.pop(context, server.id),
                           );
                         },

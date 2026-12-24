@@ -25,7 +25,7 @@ func TestMainServerGroupChoosesOnFirstFlow(t *testing.T) {
 				group serverGroup
 				want  string
 			}{
-				{"FastestPrimary", serverGroup{Primary: []string{"slow", "fast"}, Reserve: "reserve"}, "fast"},
+				{"FastestPrimary", serverGroup{Primary: []string{"slow", "fast"}, Reserve: "reserve", ToleranceMS: 200}, "fast"},
 				{"FailedFirstPrimary", serverGroup{Primary: []string{"failed", "slow"}}, "slow"},
 				{"ReserveAfterFailure", serverGroup{Primary: []string{"failed"}, Reserve: "reserve"}, "reserve"},
 				{"UnresponsivePrimary", serverGroup{Primary: []string{"unresponsive", "fast"}, Reserve: "reserve"}, "fast"},
@@ -86,6 +86,14 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(config.groups) != 1 {
+		t.Fatalf("got %d groups, want 1", len(config.groups))
+	}
+	for _, route := range config.groups {
+		if route.toleranceMS != group.ToleranceMS {
+			t.Fatalf("group tolerance lost: got %d, want %d", route.toleranceMS, group.ToleranceMS)
+		}
+	}
 	for _, raw := range config.xray["outbounds"].([]any) {
 		out := raw.(map[string]any)
 		label := strings.TrimSuffix(config.labels[out["tag"].(string)], " (резерв)")
@@ -129,6 +137,27 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 	}
 	if string(body) != want {
 		t.Fatalf("first flow used %q, want %q", body, want)
+	}
+}
+
+func TestServerGroupCustomTolerance(t *testing.T) {
+	for _, threshold := range []int64{10, 25, 1000} {
+		c := serverGroupSelector{serverGroupRoute: serverGroupRoute{primary: []string{"a", "b"}, toleranceMS: threshold}}
+		a := &observatory.OutboundStatus{OutboundTag: "a", Alive: true, Delay: 100 + threshold}
+		b := &observatory.OutboundStatus{OutboundTag: "b", Alive: true, Delay: 100}
+		c.current = "a"
+		report := []*observatory.OutboundStatus{a, b}
+		if c.pickMeasured(report) != "a" {
+			t.Fatalf("switched at exactly %d ms", threshold)
+		}
+		a.Delay++
+		if c.pickMeasured(report) != "b" {
+			t.Fatalf("did not switch above %d ms", threshold)
+		}
+		b.Alive = false
+		if c.pickMeasured(report) != "a" {
+			t.Fatalf("failed node retained with tolerance %d", threshold)
+		}
 	}
 }
 

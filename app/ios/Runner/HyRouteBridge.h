@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
+NSString *HyRouteProbeHints(void);
+void HyRouteImportProbeHints(NSString *hints);
 NSString * _Nullable HyRouteStateView(NSString *state);
 NSString * _Nullable HyRouteRecoveryState(NSString *state);
 NSString * _Nullable HyRouteAddSubscription(NSString *state, NSString *input, BOOL fromURL);
@@ -38,6 +40,7 @@ NSObject * _Nullable HyRouteStartVPN(NSObject *prepared, int32_t fd);
 BOOL HyRouteVPNHasChains(NSObject *prepared);
 NSString *HyRouteCheckVPNChains(NSObject *session);
 void HyRouteStopVPN(NSObject *session);
+BOOL HyRouteSwitchVPNServer(NSString *state);
 void HyRouteSetTrafficLogging(NSObject *session, BOOL enabled);
 NSString *HyRouteTrafficEvents(NSObject *session);
 void HyRouteClearTrafficEvents(NSObject *session);

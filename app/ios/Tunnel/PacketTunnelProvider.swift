@@ -36,6 +36,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       self.cancelGeodataStart(.cancelled)
       self.generation += 1
       let manualState = options?["state"] as? String
+      if manualState != nil, let hints = options?["probeHints"] as? String {
+        HyRouteImportProbeHints(hints)
+      }
       let journal = self.journalPath
       HyRouteRecordVPNEvent(journal, "vpn_provider_start")
       let recoveryEnabled = (self.protocolConfiguration as? NETunnelProviderProtocol)?
@@ -246,6 +249,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   override func handleAppMessage(_ data: Data, completionHandler: ((Data?) -> Void)?) {
     worker.async {
+      if data.count <= SwitchServerCommand.limit,
+         let change = try? PropertyListDecoder().decode(SwitchServerCommand.self, from: data) {
+        let changed = self.session != nil && HyRouteSwitchVPNServer(change.switchServerState)
+        completionHandler?(Data([changed ? 1 : 0]))
+        return
+      }
       if data.count <= 256, let command = try? JSONDecoder().decode(TrafficCommand.self, from: data) {
         if command.action == .vpnJournal {
           let path = self.journalPath

@@ -287,6 +287,18 @@ final class SubscriptionAndRulesTests: XCTestCase {
     XCTAssertTrue(app.buttons["dashboard-profile-demo-entry"].isHittable)
   }
 
+  func testServerInfoShowsTransportAndRunsSingleProbe() {
+    let app = launch()
+    let info = app.buttons["dashboard-info-fi"]
+    if !info.waitForExistence(timeout: 3) { tap(app.buttons["dashboard-subscription-preview"]) }
+    tap(info)
+    XCTAssertTrue(app.staticTexts["HYSTERIA2 / GECKO / UDP"].waitForExistence(timeout: 5))
+    tap(app.buttons["Проверить задержку"])
+    let server = app.buttons["dashboard-profile-fi"]
+    let measured = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "33 мс"), object: server)
+    XCTAssertEqual(XCTWaiter.wait(for: [measured], timeout: 10), .completed)
+  }
+
   func testChecksSubscriptionOnHomeAndSharesResultsWithServerDetails() {
     let app = launch()
     tap(app.buttons["dashboard-subscription-preview"])

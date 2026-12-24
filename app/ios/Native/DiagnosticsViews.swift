@@ -11,6 +11,21 @@ struct ProbeSnapshot: Decodable {
     let host: String?
     let status: String
     let ms: Int?
+    var family: String?
+    var attempts: Int?
+    var udpStatus: String?
+    var udpMs: Int?
+
+    var udpLabel: String? {
+      switch udpStatus {
+      case "ok": return "\(udpMs ?? 0) мс"
+      case "dns_error": return "Есть ответ, ошибка DNS"
+      case "timeout": return "Нет ответа"
+      case "skipped": return "Проверка пропущена"
+      case nil: return nil
+      default: return "Ошибка передачи"
+      }
+    }
 
     var label: String {
       switch status {
@@ -18,6 +33,13 @@ struct ProbeSnapshot: Decodable {
       case "pending": return "В очереди"
       case "running": return "Проверка…"
       case "timeout": return "Тайм-аут"
+      case "quic_timeout": return "QUIC не ответил"
+      case "unreachable": return "Сеть недоступна"
+      case "denied": return "Доступ к сети запрещён"
+      case "mtu": return "Пакет больше MTU"
+      case "certificate": return "Ошибка сертификата"
+      case "auth": return "Сервер отклонил вход"
+      case "tls": return "Ошибка TLS"
       case "dns": return "Ошибка DNS"
       case "configuration": return "Ошибка профиля"
       case "response": return "Ответ не 204"
@@ -54,13 +76,14 @@ final class SubscriptionMeasurements: ObservableObject {
   @Published private(set) var failedSubscription: String?
   private(set) var failureMessage = ""
 
-  func start(_ subscription: Subscription, profile: VPNProfile? = nil) {
+  func start(_ subscription: Subscription, profile: VPNProfile? = nil, diagnostic: Bool = false) {
     guard request == nil else { return }
     failedSubscription = nil
     let previous = results
     let targets = Set(profile.map { [$0.id] } ?? subscription.servers.map(\.id))
     results = results.filter { !targets.contains($0.key) }
-    request = Request(subscriptionID: subscription.id, scope: profile == nil ? "subscription" : "profile",
+    let scope = profile == nil ? "subscription" : (diagnostic ? "diagnostic" : "profile")
+    request = Request(subscriptionID: subscription.id, scope: scope,
                       target: profile?.id ?? subscription.id, previousResults: previous,
                       hadTargetResults: !targets.isDisjoint(with: previous.keys))
   }

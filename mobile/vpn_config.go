@@ -75,9 +75,10 @@ func (r *IOSVPNPlanResult) Issue() string         { return r.issue }
 func (r *IOSVPNPlanResult) GeoCategories() string { return r.geoCategories }
 
 type vpnProfile struct {
-	profile hysteria.Profile
-	tag     string
-	group   []groupMember
+	profile          hysteria.Profile
+	tag              string
+	group            []groupMember
+	groupToleranceMS int64
 }
 
 type groupMember struct {
@@ -87,14 +88,15 @@ type groupMember struct {
 
 // VPNPlan is an immutable snapshot of the selected profiles and local rules.
 type VPNPlan struct {
-	router   *Router
-	profiles []vpnProfile
-	tags     map[string]string
-	selected string
-	appScope string
-	packages []string
-	android  bool
-	splitDNS *splitDNSSettings
+	switchKey [32]byte
+	router    *Router
+	profiles  []vpnProfile
+	tags      map[string]string
+	selected  string
+	appScope  string
+	packages  []string
+	android   bool
+	splitDNS  *splitDNSSettings
 }
 
 // NewVPNPlan validates the saved selection, rules and app scope before a VPN
@@ -156,6 +158,9 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 	if err := state.validateGroupChains(cfg.ViaProfiles); err != nil {
 		return nil, errVPNRules
 	}
+	if len(cfg.Rules) == 0 {
+		cfg.Rules = nil
+	}
 	rawRules, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -168,6 +173,7 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 		return nil, errVPNRules
 	}
 	plan := &VPNPlan{router: router, tags: make(map[string]string), selected: settings.Selected, android: android, splitDNS: settings.SplitDNS}
+	plan.switchKey = state.switchKey(rawRules, android)
 	if android {
 		plan.appScope = settings.AppScope
 		if plan.appScope == "" {
@@ -201,6 +207,9 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 		}
 		target := vpnProfile{profile: profile}
 		if group, ok := groups[id]; ok {
+			if group.validTolerance() {
+				target.groupToleranceMS = group.ToleranceMS
+			}
 			for _, memberID := range group.memberIDs() {
 				member, ok := singles[memberID]
 				if !ok || member.profile.Validate() != nil {
@@ -398,7 +407,7 @@ func (p *VPNPlan) groupOutbounds(target vpnProfile, prefix string, resolve func(
 	if len(outbounds) == 0 {
 		return nil, serverGroupRoute{}, errors.New("серверы группы недоступны")
 	}
-	return outbounds, serverGroupRoute{primary: primaryTags, fallback: fallback}, nil
+	return outbounds, serverGroupRoute{primary: primaryTags, fallback: fallback, toleranceMS: target.groupToleranceMS}, nil
 }
 
 func profileOutbound(p hysteria.Profile, ip netip.Addr, tag string) (map[string]any, error) {
@@ -453,14 +462,39 @@ func profileOutbound(p hysteria.Profile, ip netip.Addr, tag string) (map[string]
 	}
 	if p.Obfs.Type != "" {
 		settings := map[string]any{"password": p.Obfs.Password}
-		if strings.EqualFold(p.Obfs.Type, "gecko") {
-			settings["minPacketSize"] = p.Obfs.MinPacketSize
-			settings["maxPacketSize"] = p.Obfs.MaxPacketSize
+		mask := strings.ToLower(p.Obfs.Type)
+		if mask == "gecko" {
+			// Xray selects Gecko only when Salamander has a positive packetSize.
+			mask = "salamander"
+			minSize, maxSize := p.Obfs.MinPacketSize, p.Obfs.MaxPacketSize
+			if minSize == 0 {
+				minSize = 512
+			}
+			if maxSize == 0 {
+				maxSize = 1200
+			}
+			if minSize < 1 || minSize > maxSize || maxSize > 2048 {
+				return nil, errors.New("некорректный диапазон размеров пакетов Gecko")
+			}
+			settings["packetSize"] = fmt.Sprintf("%d-%d", minSize, maxSize)
 		}
-		masks = append(masks, map[string]any{"type": strings.ToLower(p.Obfs.Type), "settings": settings})
+		// Xray reverses the JSON masks before wrapping a UDP socket. The
+		// port hopper owns the socket and must wrap it before Gecko/Salamander.
+		masks = append([]any{map[string]any{"type": mask, "settings": settings}}, masks...)
 	}
+	finalMask := map[string]any{}
 	if len(masks) > 0 {
-		stream["finalmask"] = map[string]any{"udp": masks}
+		finalMask["udp"] = masks
+	}
+	if p.Obfs.Type != "" {
+		// Chrome's fixed 1250-byte QUIC packets exceed the mobile path
+		// budget after obfuscation. Use the 1200-byte mobile dialer instead.
+		finalMask["quicParams"] = map[string]any{
+			"disableChromeParrot": true, "disablePathMTUDiscovery": true,
+		}
+	}
+	if len(finalMask) != 0 {
+		stream["finalmask"] = finalMask
 	}
 	return map[string]any{
 		"tag": tag, "protocol": "hysteria", "streamSettings": stream,
@@ -482,12 +516,9 @@ func setDialerProxy(out map[string]any, upstream string) {
 }
 
 func vpnResolve(ctx context.Context, host string) netip.Addr {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap()
-	}
-	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil || len(addresses) == 0 {
+	addresses := vpnAddresses(ctx, host, net.DefaultResolver.LookupNetIP)
+	if len(addresses) == 0 {
 		return netip.Addr{}
 	}
-	return addresses[0].Unmap()
+	return addresses[0]
 }

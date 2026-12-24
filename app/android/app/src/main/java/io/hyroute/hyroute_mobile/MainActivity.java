@@ -28,7 +28,7 @@ public class MainActivity extends FlutterActivity {
     private static final int VPN_PERMISSION = 600;
     private static final int GEO_FILE = 601;
     private MethodChannel coreChannel;
-    private ProbeBatch probeBatch;
+    private ProbeSession probeSession;
     private MethodChannel.Result geoImportResult;
     private String geoImportKind;
 
@@ -43,7 +43,9 @@ public class MainActivity extends FlutterActivity {
         coreChannel = new MethodChannel(
                 messenger, "io.hyroute/core", StandardMethodCodec.INSTANCE,
                 messenger.makeBackgroundTaskQueue());
-        coreChannel.setMethodCallHandler(this::handleCoreCall);
+        ProbeSession session = new ProbeSession();
+        probeSession = session;
+        coreChannel.setMethodCallHandler((call, result) -> handleCoreCall(call, result, session));
     }
 
     @Override
@@ -52,10 +54,14 @@ public class MainActivity extends FlutterActivity {
             coreChannel.setMethodCallHandler(null);
             coreChannel = null;
         }
+        if (probeSession != null) {
+            probeSession.close();
+            probeSession = null;
+        }
         super.cleanUpFlutterEngine(flutterEngine);
     }
 
-    private void handleCoreCall(MethodCall call, MethodChannel.Result result) {
+    private void handleCoreCall(MethodCall call, MethodChannel.Result result, ProbeSession probes) {
         try {
             ClientStore store = new ClientStore(getNoBackupFilesDir());
             switch (call.method) {
@@ -176,6 +182,9 @@ public class MainActivity extends FlutterActivity {
                 case "launchableApps":
                     result.success(launchableApps());
                     break;
+                case "switchVPNServer":
+                    result.success(Mobile.switchVPNServer(store.read()));
+                    break;
                 case "vpnStatus":
                     result.success(HyRouteVpnService.status());
                     break;
@@ -192,19 +201,22 @@ public class MainActivity extends FlutterActivity {
                 case "vpnJournal":
                     result.success(Mobile.vpnJournalEvents(journalPath(), ""));
                     break;
-                case "probeStart":
-                    if (probeBatch != null) probeBatch.cancel();
-                    probeBatch = Mobile.startProbe(store.read(), call.argument("scope"), call.argument("id"), journalPath());
-                    result.success(probeBatch.snapshot());
-                    break;
-                case "probeStatus":
-                    result.success(probeBatch == null ? null : probeBatch.snapshot());
-                    break;
-                case "probeCancel":
-                    if (probeBatch != null) {
-                        probeBatch.cancel();
-                        probeBatch = null;
+                case "probeStart": {
+                    if (!probes.prepare()) {
+                        result.success(null);
+                        break;
                     }
+                    ProbeBatch batch = Mobile.startProbe(store.read(), call.argument("scope"), call.argument("id"), journalPath());
+                    result.success(probes.attach(batch) ? batch.snapshot() : null);
+                    break;
+                }
+                case "probeStatus": {
+                    ProbeBatch batch = probes.current();
+                    result.success(batch == null ? null : batch.snapshot());
+                    break;
+                }
+                case "probeCancel":
+                    probes.cancel();
                     result.success(null);
                     break;
                 case "startVpn":

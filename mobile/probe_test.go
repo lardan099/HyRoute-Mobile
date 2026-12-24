@@ -2,18 +2,40 @@ package mobile
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
 	"github.com/lardan099/hyroute-mobile/internal/vless"
 )
+
+func TestProbeFailureStatus(t *testing.T) {
+	for err, want := range map[error]string{
+		syscall.ENETUNREACH: "unreachable",
+		syscall.EACCES:      "denied",
+		syscall.EMSGSIZE:    "mtu",
+		errors.New("peer cert is unrecognized (against pinnedPeerCertSha256)"): "certificate",
+		errors.New("auth failed code 404"):                                     "auth",
+		errors.New("timeout: no recent network activity"):                      "quic_timeout",
+		errors.New("remote error: tls: handshake failure"):                     "tls",
+		errors.New("private.example/secret"):                                   "connection",
+	} {
+		failure := make(probeFailure, 1)
+		failure.SubmitError(fmt.Errorf("private.example: %w", err))
+		failure.SubmitError(errors.New("stream closed"))
+		if got := <-failure; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
 
 func TestProbeChecksEachGroupMemberAndSingleProfile(t *testing.T) {
 	const credential = "00000000-0000-4000-8000-000000000001"
@@ -33,6 +55,7 @@ func TestProbeChecksEachGroupMemberAndSingleProfile(t *testing.T) {
 		"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}]}`, port, credential))
 	single := hysteria.Profile{ID: "member", Name: "Тест", Protocol: hysteria.ProtoVLESS,
 		Host: "127.0.0.1", Ports: fmt.Sprint(port), VLESS: vless.Settings{ID: credential}}
+	t.Run("AlternateIP", func(t *testing.T) { testProbeFallback(t, single, endpoint.URL) })
 	group := hysteria.Profile{ID: "group", Name: "Группа", Protocol: hysteria.ProtoVLESS,
 		Balance: &vless.Balance{Nodes: []vless.Node{
 			{Host: single.Host, Port: port, Settings: single.VLESS},
@@ -45,6 +68,12 @@ func TestProbeChecksEachGroupMemberAndSingleProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := filepath.Join(t.TempDir(), "vpn.json")
+	for _, id := range []string{"member", "group", "sub"} {
+		if batch, err := startProbe(string(raw), "diagnostic", id, journal, endpoint.URL); err == nil {
+			batch.Cancel()
+			t.Fatalf("unexpected UDP diagnostic for %s", id)
+		}
+	}
 	for _, tc := range []struct {
 		scope, id string
 		count     int

@@ -109,6 +109,10 @@ func TestParseForeign(t *testing.T) {
 		// Xray: pcs and fm.
 		{`hy2://fake-password@[2001:db8::1]:443?pcs=` + pin + `&fm={"udp":[{"type":"salamander","settings":{"password":"fake-obfs"}}]}`,
 			Link{Auth: "fake-password", Host: "2001:db8::1", Ports: "443", ObfsType: "salamander", ObfsPassword: "fake-obfs", PinSHA256: pin}, nil},
+		{`hy2://fake-password@host?fm={"udp":[{"type":"salamander","settings":{"password":"fake-obfs","packetSize":"600-1100"}}]}`,
+			Link{Auth: "fake-password", Host: "host", Ports: "443", ObfsType: "gecko", ObfsPassword: "fake-obfs", MinPacketSize: 600, MaxPacketSize: 1100}, nil},
+		{`hy2://fake-password@host?fm={"udp":[{"type":"gecko","settings":{"password":"fake-obfs","packetSize":900}}]}`,
+			Link{Auth: "fake-password", Host: "host", Ports: "443", ObfsType: "gecko", ObfsPassword: "fake-obfs", MinPacketSize: 900, MaxPacketSize: 900}, nil},
 		// No port: 443.
 		{"hy2://fake-password@vpn.example.com",
 			Link{Auth: "fake-password", Host: "vpn.example.com", Ports: "443"}, nil},
@@ -159,6 +163,7 @@ func TestParseErrors(t *testing.T) {
 		"hy2://fake@vpn.example.com:443?mport=a-b",
 		"hy2://fake@vpn.example.com:443?obfs=xor&obfs-password=x",
 		"hy2://fake@vpn.example.com:443?obfs=salamander",
+		`hy2://fake@host?fm={"udp":[{"type":"salamander","settings":{"password":"fake-obfs","packetSize":"0-3000"}}]}`,
 		"hy2://fake@vpn.example.com:443?insecure=maybe",
 		"hy2://fake%zz@vpn.example.com:443",
 		"hy2://fake@vpn.example.com:443?a=%zz",

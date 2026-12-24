@@ -1,6 +1,14 @@
 #import "HyRouteBridge.h"
 #import <HyRouteCore/HyRouteCore.h>
 
+NSString *HyRouteProbeHints(void) {
+    return MobileVPNProbeHints() ?: @"";
+}
+
+void HyRouteImportProbeHints(NSString *hints) {
+    MobileImportVPNProbeHints(hints);
+}
+
 NSString * _Nullable HyRouteRecoveryState(NSString *state) {
     NSError *error = nil;
     NSString *snapshot = MobileVPNRecoveryState(state, &error);
@@ -191,6 +199,10 @@ BOOL HyRouteVPNHasChains(NSObject *prepared) {
 
 NSString *HyRouteCheckVPNChains(NSObject *session) {
     return [(MobileVPNSession *)session checkChains] ?: @"idle";
+}
+
+BOOL HyRouteSwitchVPNServer(NSString *state) {
+    return MobileSwitchVPNServer(state);
 }
 
 void HyRouteStopVPN(NSObject *session) {

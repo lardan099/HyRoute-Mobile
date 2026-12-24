@@ -104,6 +104,8 @@ func init() {
 			return nil, err
 		}
 		router := &vpnFlowRouter{Router: delegate.(routing.Router), vpnContextValue: state}
+		router.journal, _ = ctx.Value(trafficContextKey{}).(*trafficConfiguration)
+		router.active.Store(state.configuration.plan)
 		router.prepareGroupChecks(ctx)
 		return router, nil
 	}))
@@ -234,6 +236,9 @@ func (p *vpnConfiguration) start(ctx context.Context, hooks VPNPlatform) (*core.
 type vpnFlowRouter struct {
 	routing.Router
 	vpnContextValue
+	active       atomic.Pointer[VPNPlan]
+	journal      *trafficConfiguration
+	added        int
 	groupChecks  map[string]*serverGroupSelector
 	cancelGroups context.CancelFunc
 }
@@ -299,7 +304,10 @@ func vpnSubject(ctx routing.Context) (subject rules.Subject) {
 }
 
 func (r *vpnFlowRouter) route(ctx routing.Context) string {
-	plan := r.configuration.plan
+	plan := r.active.Load()
+	if plan == nil {
+		plan = r.configuration.plan
+	}
 	subject := vpnSubject(ctx)
 	if subject.Proto == 0 {
 		return blockTag

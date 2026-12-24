@@ -272,21 +272,34 @@ struct VPNRecoveryPage: View {
 struct ProfileRow: View {
   let profile: VPNProfile
   var selected = false
+  var status: String?
   @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
-    HStack(spacing: 12) {
-      VStack(alignment: .leading, spacing: 3) {
-        Text(profile.displayTitle).font(.body.weight(selected ? .medium : .regular))
-          .foregroundStyle(HyStyle.ink).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+    HStack(spacing: 9) {
+      HStack(spacing: 4) {
+        Circle().fill(selected ? Color.orange : Color.clear).frame(width: 8, height: 8)
+        if let flag = profile.flag {
+          Text(String(flag)).font(.system(size: 34)).fixedSize()
+            .frame(width: 26, height: 26).clipShape(Circle())
+        } else {
+          Image(systemName: profile.balance == true ? "square.stack.3d.up" : "globe")
+            .font(.system(size: 20)).foregroundStyle(HyStyle.accent).frame(width: 26, height: 26)
+        }
+      }
+      .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(profile.rowTitle).font(.body.weight(selected ? .medium : .regular))
+          .foregroundStyle(HyStyle.ink).lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+          .accessibilityLabel(profile.title)
+        Text(profile.missing == true ? "Сервер недоступен" : profile.serverLabel)
+          .font(.caption2).foregroundStyle(HyStyle.muted)
           .fixedSize(horizontal: false, vertical: true)
-        Text(profile.missing == true ? "Сервер недоступен" : profile.transport)
-          .font(.footnote).foregroundStyle(HyStyle.muted)
-          .fixedSize(horizontal: false, vertical: true)
+        if let status {
+          Text(status).font(.caption).foregroundStyle(HyStyle.muted)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .layoutPriority(1)
-      if selected { Image(systemName: "checkmark").font(.footnote.weight(.semibold)).foregroundStyle(HyStyle.accent) }
     }
     .frame(minHeight: 44)
     .contentShape(Rectangle())
@@ -313,7 +326,7 @@ struct ProfilePicker: View {
             Label("Основной профиль", systemImage: "star")
           }
         }
-        ForEach((candidates ?? client.state.profiles).filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.host?.localizedCaseInsensitiveContains(query) == true }) { profile in
+        ForEach((candidates ?? client.state.profiles).filter { $0.matches(query) || $0.host?.localizedCaseInsensitiveContains(query) == true }) { profile in
           Button {
             if let select {
               select(profile.id)
@@ -348,7 +361,7 @@ private struct SubscriptionsPage: View {
     let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let visible = client.state.subscriptions.filter { item in
       search.isEmpty || item.name.localizedCaseInsensitiveContains(search) ||
-        item.servers.contains { $0.displayTitle.localizedCaseInsensitiveContains(search) }
+        item.servers.contains { $0.matches(search) }
     }
     return List {
       if client.state.subscriptions.isEmpty {
@@ -437,7 +450,7 @@ struct SubscriptionPage: View {
     if let item = client.state.subscriptions.first(where: { $0.id == id }) {
       let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
       let visible = item.servers.filter { profile in
-        search.isEmpty || profile.displayTitle.localizedCaseInsensitiveContains(search)
+        profile.matches(search)
       }
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
@@ -454,11 +467,11 @@ struct SubscriptionPage: View {
               ForEach(visible) { profile in
                 serverRow(profile, in: item)
                 if profile.id != visible.last?.id {
-                  Divider().overlay(HyStyle.stroke).padding(.horizontal, 12)
+                  Divider().overlay(HyStyle.stroke).padding(.leading, 55).padding(.trailing, 12)
                 }
               }
             }
-            .background(HyStyle.surface, in: RoundedRectangle(cornerRadius: 14))
+            .background(HyStyle.surface, in: RoundedRectangle(cornerRadius: 20))
           }
         }
         .padding(.horizontal, 16)
@@ -533,6 +546,10 @@ struct SubscriptionPage: View {
         .buttonStyle(.plain)
         .disabled(client.busy || profile.missing == true)
         .accessibilityIdentifier("subscription-profile-\(profile.id)")
+        if profile.balance != true, let row = rows.first, row.ms != nil {
+          Text(row.label).font(.caption.monospacedDigit()).foregroundStyle(HyStyle.success)
+            .fixedSize().accessibilityIdentifier("subscription-result-\(profile.id)")
+        }
         if profile.missing != true {
           Button {
             if profile.balance == true { expandedGroups.insert(profile.id) }
@@ -569,14 +586,14 @@ struct SubscriptionPage: View {
         }
         .font(.subheadline)
         .foregroundStyle(HyStyle.muted)
-      } else if let row = rows.first {
+      } else if let row = rows.first, row.ms == nil {
         Text(row.label).font(.subheadline.monospacedDigit())
-          .foregroundStyle(row.ms == nil ? HyStyle.muted : HyStyle.success)
+          .foregroundStyle(HyStyle.muted)
           .accessibilityIdentifier("subscription-result-\(profile.id)")
       }
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 8)
+    .padding(.horizontal, 8)
+    .padding(.vertical, 3)
   }
 }
 

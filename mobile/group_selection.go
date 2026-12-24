@@ -21,8 +21,9 @@ const (
 )
 
 type serverGroupRoute struct {
-	primary  []string
-	fallback string
+	primary     []string
+	fallback    string
+	toleranceMS int64
 }
 
 type serverGroupSelector struct {
@@ -159,10 +160,14 @@ func (c *serverGroupSelector) pickMeasured(statuses []*observatory.OutboundStatu
 			best, bestOrder = status, order
 		}
 	}
+	tolerance := c.toleranceMS
+	if tolerance == 0 {
+		tolerance = groupSwitchToleranceMS
+	}
 	switch {
 	case best == nil:
 		c.current = ""
-	case active == nil || active.Delay-best.Delay > groupSwitchToleranceMS:
+	case active == nil || active.Delay-best.Delay > tolerance:
 		c.current = best.OutboundTag
 	}
 	return c.current

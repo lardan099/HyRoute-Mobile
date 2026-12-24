@@ -52,14 +52,18 @@ func VPNRecoveryState(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	data, err := json.Marshal(state.recovery())
+	return string(data), err
+}
+
+func (state clientState) recovery() clientState {
 	recovery := clientState{Settings: state.Settings, ServerGroups: state.ServerGroups}
 	for _, item := range state.Subscriptions {
 		recovery.Subscriptions = append(recovery.Subscriptions, savedSubscription{
 			Snapshot: importedSubscription{Servers: item.Snapshot.Servers},
 		})
 	}
-	data, err := json.Marshal(recovery)
-	return string(data), err
+	return recovery
 }
 
 // AddClientSubscription returns an updated snapshot for encrypted storage only.

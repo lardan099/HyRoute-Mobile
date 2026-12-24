@@ -18,6 +18,8 @@ const (
 	version      = "v1.260327.1-0.20261031132019-a4a3dff5b20c"
 	connSHA256   = "d14c8699bc3c749ee0d186faebc0c8ae1fe56813854bfefc2c4d777fb6258c72"
 	visionSHA256 = "2fbb0ccef9d4a6d81139976494289b349c26e8468076a491d5f80481136a2b84"
+	dialerSHA256 = "4cdd690de3d165ee11abb1423c69a59a1ba58e3fd712ebb0bec168550f41b7e5"
+	hopSHA256    = "22290914121a630d441d07dc600d87bfda198e6d22837dc0b7dac9432c8932b2"
 )
 
 func main() {
@@ -98,7 +100,134 @@ func prepareModule(outputDir string) (string, error) {
 	if err := patchVision(filepath.Join(moduleDir, "proxy", "proxy.go")); err != nil {
 		return "", err
 	}
+	if err := patchHysteria(filepath.Join(moduleDir, "transport", "internet", "hysteria", "dialer.go")); err != nil {
+		return "", err
+	}
+	if err := patchRemoteHop(filepath.Join(moduleDir, "transport", "internet", "finalmask", "udphop", "conn.go")); err != nil {
+		return "", err
+	}
 	return moduleDir, nil
+}
+
+// For intervalRemote, keep the same socket across port changes. A successful
+// UDP send is not proof that the peer responded.
+func patchRemoteHop(path string) error {
+	source, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(source)); got != hopSHA256 {
+		return fmt.Errorf("unexpected Xray udphop checksum %s", got)
+	}
+	for _, change := range [][2]string{
+		{"\tremotePorts []uint32", `	remotePorts []uint32
+	pendingPort int
+	replyPort int
+	trialStarted time.Time
+	triedAlternate bool
+	quietPort int
+	quietUntil time.Time`},
+		{"\toldIP := c.addr.IP", `	if c.remote && !c.local && len(c.remoteIPs) == 0 && len(c.remotePorts) != 0 {
+		c.pendingPort = c.anotherPort(time.Now())
+		return
+	}
+	oldIP := c.addr.IP`},
+		{"\t\treturn n, packet.addr, packet.err", `		if n > 0 && packet.err == nil && c.remote && !c.local && len(c.remoteIPs) == 0 {
+			// A UDP source is only a liveness hint. Never learn a destination
+			// from a packet or treat it as QUIC authentication.
+			if from, ok := packet.addr.(*net.UDPAddr); ok && from != nil {
+				c.mu.Lock()
+				if from.Port == c.addr.Port && from.IP.Equal(c.addr.IP) && from.Zone == c.addr.Zone {
+					c.replyPort = c.addr.Port
+					c.trialStarted = time.Time{}
+				}
+				c.mu.Unlock()
+			}
+		}
+		return n, packet.addr, packet.err`},
+		{"func (c *udpHopConn) WriteTo(", `// Caller holds mu. Consider only ports in the configured pool.
+func (c *udpHopConn) anotherPort(now time.Time) int {
+	start := mrand.Intn(len(c.remotePorts))
+	for i := range c.remotePorts {
+		port := int(c.remotePorts[(start+i)%len(c.remotePorts)])
+		if port != c.addr.Port && (port != c.quietPort || !now.Before(c.quietUntil)) {
+			return port
+		}
+	}
+	return 0
+}
+
+func (c *udpHopConn) WriteTo(`},
+		{`	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, err = c.cur.WriteTo(p, c.addr)`, `	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.remote && !c.local && len(c.remoteIPs) == 0 && len(c.remotePorts) > 1 && c.replyPort != c.addr.Port {
+		now := time.Now()
+		switch {
+		case c.trialStarted.IsZero():
+			c.trialStarted = now
+		case c.replyPort != 0 && now.Sub(c.trialStarted) >= 1500*time.Millisecond:
+			// Change the destination of the next write, never replay data.
+			c.quietPort, c.quietUntil = c.addr.Port, now.Add(30*time.Second)
+			c.pendingPort = c.replyPort
+		case c.replyPort == 0 && !c.triedAlternate && now.Sub(c.trialStarted) >= time.Second:
+			// The initial random port may itself be silent. Allow one early
+			// alternative before the ordinary hopping interval.
+			c.triedAlternate = true
+			c.pendingPort = c.anotherPort(now)
+		}
+	}
+	if port := c.pendingPort; port != 0 {
+		c.pendingPort = 0
+		if port != c.addr.Port {
+			next := *c.addr
+			next.Port = port
+			n, err = c.cur.WriteTo(p, &next)
+			if err == nil && n == len(p) {
+				c.addr = &next
+				c.trialStarted = time.Now()
+				return n, nil
+			}
+			// A partial send must never be replayed.
+			if n != 0 {
+				if err == nil {
+					err = io.ErrShortWrite
+				}
+				return n, err
+			}
+		}
+	}
+	_, err = c.cur.WriteTo(p, c.addr)`},
+	} {
+		if bytes.Count(source, []byte(change[0])) != 1 {
+			return errors.New("Xray udphop patch context must match exactly once")
+		}
+		source = bytes.Replace(source, []byte(change[0]), []byte(change[1]), 1)
+	}
+	return os.WriteFile(path, source, 0644)
+}
+
+// Xray has no JSON setting for QUIC's initial packet size. On paths with a
+// 1280-byte MTU, leave room for IPv6, UDP and the eight-byte obfuscation salt.
+func patchHysteria(path string) error {
+	source, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(source)); got != dialerSHA256 {
+		return fmt.Errorf("unexpected Xray Hysteria dialer checksum %s", got)
+	}
+	before := []byte("\tif quicParams.InitStreamReceiveWindow == 0 {")
+	if bytes.Count(source, before) != 1 {
+		return errors.New("Xray Hysteria patch context must match exactly once")
+	}
+	insert := []byte(`	if quicParams.DisableChromeParrot && quicParams.DisablePathMtuDiscovery {
+		quicConfig.InitialPacketSize = 1200
+		quicConfig.OmitMaxDatagramFrameSize = false
+	}
+`)
+	return os.WriteFile(path, bytes.Replace(source, before, append(insert, before...), 1), 0644)
 }
 
 // Vision inspects packets from both directions using the same TLS detector.
