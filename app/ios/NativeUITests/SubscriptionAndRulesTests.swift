@@ -178,6 +178,28 @@ final class SubscriptionAndRulesTests: XCTestCase {
     XCTAssertTrue(app.navigationBars["HyRoute"].exists)
   }
 
+  func testMakesChainExitPrimary() {
+    let app = launch(screen: "routes-test")
+    tap(app.buttons["tab-rules"])
+    tap(app.segmentedControls.buttons["Настройки"].firstMatch)
+    tap(app.buttons["rules-chains"])
+    tap(app.buttons["new-chain"])
+    tap(app.buttons["chain-entry"])
+    tap(app.buttons["picker-profile-demo-entry"])
+    tap(app.buttons["chain-exit"])
+    tap(app.buttons["picker-profile-demo-third"])
+    let toggle = app.switches["chain-make-primary"]
+    XCTAssertTrue(toggle.waitForExistence(timeout: 10))
+    toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+    tap(app.buttons["chain-save"])
+    XCTAssertTrue(app.buttons["saved-chain-demo-third"].waitForExistence(timeout: 10))
+    tap(app.buttons["Закрыть"])
+    tap(app.buttons["tab-home"])
+    let picker = app.buttons["profilePicker"]
+    XCTAssertTrue(picker.waitForExistence(timeout: 10))
+    XCTAssertEqual(picker.value as? String, "Третий сервер, через Запасной сервер")
+  }
+
   func testDeletesSavedChainAndKeepsItsServers() {
     let app = launch(screen: "routes-test")
     tap(app.buttons["tab-rules"])

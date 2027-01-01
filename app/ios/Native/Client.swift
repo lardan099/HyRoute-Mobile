@@ -881,11 +881,10 @@ final class Client: ObservableObject, VPNCommandTarget {
     await applySettingsChange(updated)
   }
 
-  func refreshIssue(_ item: Subscription) -> String? {
+  func refreshError(_ item: Subscription) -> String? {
     guard refreshingSubscription != item.id else { return nil }
     if refreshErrors.contains(item.id) { return "Не удалось сохранить обновление. Список сохранён." }
-    guard item.refreshFailed == true else { return item.refreshIssue }
-    return (item.refreshIssue ?? "Обновление не удалось.") + " Список сохранён."
+    return item.refreshError
   }
 
   func refresh(_ id: String) async {
@@ -929,13 +928,13 @@ final class Client: ObservableObject, VPNCommandTarget {
     return await save(next, reportError: reportError)
   }
 
-  func saveChain(exit: String, entry: String?) async throws {
+  func saveChain(exit: String, entry: String?, makePrimary: Bool = false) async throws {
     guard !busy else { throw ClientMessage(text: "Дождитесь окончания сохранения.") }
     busy = true
     defer { busy = false }
     var settings = state.settings
     settings.routing.viaProfiles[exit] = entry
-    settings.selected = state.selected?.id
+    settings.selected = makePrimary && entry != nil ? exit : state.selected?.id
     do {
       let updated = try await core.save(settings)
       await applySettingsChange(updated)

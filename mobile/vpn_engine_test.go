@@ -3,8 +3,11 @@ package mobile
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -20,6 +23,7 @@ import (
 
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
 	"github.com/lardan099/hyroute-mobile/internal/vless"
+	"github.com/xtls/reality"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -290,24 +294,7 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 	t.Run("GeckoDatagrams", func(t *testing.T) {
 		for _, android := range []bool{false, true} {
 			t.Run(fmt.Sprintf("android=%v", android), func(t *testing.T) {
-				echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer echo.Close()
-				go func() {
-					packet := make([]byte, 65535)
-					for {
-						n, from, err := echo.ReadFromUDPAddrPort(packet)
-						if err != nil {
-							return
-						}
-						if _, err := echo.WriteToUDPAddrPort(packet[:n], from); err != nil {
-							return
-						}
-					}
-				}()
-				port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`, echo.LocalAddr().String())
+				port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`, startUDPEcho(t))
 				relay, _ := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), 1232)
 				raw, err := AddClientSubscription("", fmt.Sprintf("hy2://%s@127.0.0.1:%d?obfs=gecko&obfs-password=test-mask&pinSHA256=%s#UDP", auth, relay.Port(), exit.TLS.PinSHA256), false)
 				if err != nil {
@@ -351,6 +338,38 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 		defer cancel()
 		if status, _ := (probeTarget{profile: badPin}).measure(ctx, endpoint.URL, nil); status != "certificate" {
 			t.Fatalf("Gecko probe with incorrect certificate pin returned %q", status)
+		}
+	})
+	t.Run("RealityToGecko", func(t *testing.T) {
+		for _, network := range []string{"tcp", "udp"} {
+			t.Run(network, func(t *testing.T) {
+				target := endpoint.Listener.Addr().String()
+				if network == "udp" {
+					target = startUDPEcho(t)
+				}
+				port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`, target)
+				// Only the VLESS entry knows the Gecko port. Only the exit knows the TCP/UDP target.
+				for _, flow := range []string{"", vless.FlowVision} {
+					entry := startRealityEntry(t, tlsFixture.Listener.Addr().String(), port, flow)
+					via := exit
+					via.Ports = "443"
+					via.Obfs = hysteria.Obfs{Type: "gecko", Password: "test-mask"}
+					state := clientState{
+						Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: []hysteria.Profile{entry, via}}}},
+						Settings:      clientSettings{Selected: via.ID, Routing: json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"hy2":"reality"}}`)},
+					}
+					raw := encodeNetworkTestState(t, state)
+					for _, android := range []bool{false, true} {
+						t.Run(fmt.Sprintf("vision=%v/android=%v", flow != "", android), func(t *testing.T) {
+							if network == "udp" {
+								assertGeckoDatagrams(t, raw, android)
+							} else {
+								assertVPNStateRoundTripWithLog(t, raw, "http://127.0.0.1:1/"+strings.Repeat("a", 4096), android, nil)
+							}
+						})
+					}
+				}
+			})
 		}
 	})
 	t.Run("ViaVisionUDP443", func(t *testing.T) {
@@ -420,7 +439,7 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 		}
 		state.ServerGroups = []serverGroup{{ID: "group", Name: "First hop", Primary: []string{"primary"}, Reserve: ordered[2]}}
 		state.Settings.Routing = json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"hy2":"group"}}`)
-		journal := assertVPNStateRoundTripWithLog(t, encodeNetworkTestState(t, state), endpoint.URL, func(active *core.Instance) {
+		journal := assertVPNStateRoundTripWithLog(t, encodeNetworkTestState(t, state), endpoint.URL, false, func(active *core.Instance) {
 			probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusNoContent)
 			}))
@@ -455,6 +474,71 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 			testVPNChainRecovery(t, encodeNetworkTestState(t, state), endpoint.URL, stall)
 		})
 	})
+}
+
+func startUDPEcho(t *testing.T) string {
+	t.Helper()
+	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = echo.Close() })
+	go func() {
+		packet := make([]byte, 65535)
+		for {
+			n, from, err := echo.ReadFromUDPAddrPort(packet)
+			if err != nil {
+				return
+			}
+			if _, err := echo.WriteToUDPAddrPort(packet[:n], from); err != nil {
+				return
+			}
+		}
+	}()
+	return echo.LocalAddr().String()
+}
+
+func startRealityEntry(t *testing.T, target string, geckoPort int, flow string) hysteria.Profile {
+	t.Helper()
+	const credential = "00000000-0000-4000-8000-000000000004"
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	startVPNTestServer(t, fmt.Sprintf(`{"log":{"loglevel":"none","access":"none"},
+		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless",
+		  "settings":{"decryption":"none","clients":[{"id":%q,"flow":%q}]},
+		  "streamSettings":{"network":"tcp","security":"reality","realitySettings":{
+		    "target":%q,"serverNames":["example.org"],"privateKey":%q,"shortIds":["abcd"]}}}],
+		"outbounds":[{"protocol":"freedom","settings":{"redirect":"127.0.0.1:%d",
+		  "finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}]}`,
+		port, credential, flow, target, base64.RawURLEncoding.EncodeToString(key.Bytes()), geckoPort))
+	// REALITY inspects the local TLS target asynchronously. A connection made
+	// before that completes can spend the entire HTTP timeout waiting for it.
+	deadline := time.Now().Add(5 * time.Second)
+	for alpn := range 3 {
+		for {
+			value, _ := reality.GlobalPostHandshakeRecordsLens.Load(fmt.Sprintf("%s example.org %d", target, alpn))
+			if _, ready := value.([]int); ready {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("local REALITY entry was not ready")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return hysteria.Profile{
+		ID: "reality", Name: "REALITY entry", Protocol: hysteria.ProtoVLESS, Host: "127.0.0.1", Ports: fmt.Sprint(port),
+		VLESS: vless.Settings{ID: credential, Flow: flow, Security: "reality", SNI: "example.org",
+			PublicKey: base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), ShortID: "abcd"},
+	}
 }
 
 // The relay drops packets from the original Hysteria UDP socket but still
@@ -769,12 +853,12 @@ func encodeNetworkTestState(t *testing.T, state clientState) string {
 
 func assertVPNStateRoundTrip(t *testing.T, raw, target string) {
 	t.Helper()
-	assertVPNStateRoundTripWithLog(t, raw, target, nil)
+	assertVPNStateRoundTripWithLog(t, raw, target, false, nil)
 }
 
-func assertVPNStateRoundTripWithLog(t *testing.T, raw, target string, before func(*core.Instance)) *trafficJournal {
+func assertVPNStateRoundTripWithLog(t *testing.T, raw, target string, android bool, before func(*core.Instance)) *trafficJournal {
 	t.Helper()
-	plan, err := NewVPNPlan(raw, false)
+	plan, err := NewVPNPlan(raw, android)
 	if err != nil {
 		t.Fatal(err)
 	}

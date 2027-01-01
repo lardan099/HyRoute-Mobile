@@ -119,6 +119,7 @@ struct Dashboard: View {
           .accessibilityIdentifier("dashboard-vpn-status")
       }
       if let profile = client.state.selected {
+        let via = client.state.settings.routing.viaProfiles[profile.id].map { client.state.profileTitle($0) }
         Button { choosingProfile = true } label: {
           HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
@@ -128,6 +129,11 @@ struct Dashboard: View {
                 .foregroundStyle(HyStyle.onConnection)
                 .fixedSize(horizontal: false, vertical: true)
               Text(profile.serverLabel).font(.footnote).foregroundStyle(HyStyle.connectionDetail)
+              if let via {
+                Label("Через \(via)", systemImage: "link")
+                  .font(.footnote).foregroundStyle(HyStyle.connectionDetail)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
             }
             Spacer(minLength: 8)
             Image(systemName: "chevron.up.chevron.down").font(.subheadline.weight(.semibold))
@@ -138,7 +144,7 @@ struct Dashboard: View {
         }
         .buttonStyle(HyPress())
         .accessibilityLabel("Основной профиль")
-        .accessibilityValue(profile.displayTitle)
+        .accessibilityValue(via.map { "\(profile.displayTitle), через \($0)" } ?? profile.displayTitle)
         .accessibilityIdentifier("profilePicker")
       }
       if client.state.selected == nil && !active {
@@ -228,7 +234,7 @@ private struct DashboardSubscription: View {
         .accessibilityIdentifier("dashboard-probe-\(item.id)")
       }
       .padding(.vertical, 5)
-      if let message = client.refreshIssue(item) {
+      if let message = client.refreshError(item) {
         Text(message)
           .font(.footnote).foregroundStyle(HyStyle.failure)
           .fixedSize(horizontal: false, vertical: true)

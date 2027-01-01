@@ -188,6 +188,11 @@ struct Subscription: Decodable, Identifiable {
   let refreshFailed: Bool?
   let refreshIssue: String?
 
+  var refreshError: String? {
+    guard refreshFailed == true else { return nil }
+    return (refreshIssue ?? "Обновление не удалось.") + " Список сохранён."
+  }
+
   var name: String {
     guard let title, !title.isEmpty else { return "Импортированные серверы" }
     return title

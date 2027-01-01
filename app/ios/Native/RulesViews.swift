@@ -579,6 +579,7 @@ private struct ChainForm: View {
   @State private var exit: String
   @State private var entry: String
   @State private var picker: Endpoint?
+  @State private var makePrimary = false
   @State private var confirmingDelete = false
   @State private var error: String?
 
@@ -600,7 +601,7 @@ private struct ChainForm: View {
     !client.busy && entry != exit && !entry.isEmpty && !exit.isEmpty &&
       client.state.profiles.contains { $0.id == entry } &&
       client.state.chainProfiles.contains { $0.id == exit } &&
-      (draft.isNew || entry != draft.entry)
+      (draft.isNew || entry != draft.entry || makePrimary)
   }
 
   var body: some View {
@@ -613,8 +614,17 @@ private struct ChainForm: View {
           HyRow(title: "2. Выходной профиль", symbol: "arrow.up.right",
                 detail: client.state.profileTitle(exit), disclosure: false)
         }
+        if !exit.isEmpty && client.state.selected?.id != exit {
+          Toggle("Сделать выходной профиль основным", isOn: $makePrimary)
+            .accessibilityIdentifier("chain-make-primary")
+        }
       } footer: {
-        Text("Трафик сначала идёт через первый профиль, затем через выходной.")
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Цепочка используется при выборе выходного профиля на главной или в правиле.")
+          if client.state.chainProfiles.first(where: { $0.id == exit })?.transport == "Hysteria 2" {
+            Text("Для Hysteria 2 первый сервер должен пропускать UDP.")
+          }
+        }
       }
       .listRowBackground(HyStyle.surface)
       if let error {
@@ -643,7 +653,12 @@ private struct ChainForm: View {
         ? client.state.profiles.filter { $0.id != exit }
         : client.state.chainProfiles.filter { $0.id != entry && client.state.settings.routing.viaProfiles[$0.id] == nil }
       ProfilePicker(client: client, selected: endpoint == .entry ? entry : exit, select: { id in
-        if endpoint == .entry { entry = id } else { exit = id }
+        if endpoint == .entry {
+          entry = id
+        } else if exit != id {
+          exit = id
+          makePrimary = false
+        }
         error = nil
       }, candidates: candidates, pickerTitle: endpoint.title, offerMainProfile: false)
     }
@@ -667,7 +682,7 @@ private struct ChainForm: View {
   private func save(entry: String?) async {
     error = nil
     do {
-      try await client.saveChain(exit: exit, entry: entry)
+      try await client.saveChain(exit: exit, entry: entry, makePrimary: makePrimary)
       dismiss()
     } catch { self.error = error.localizedDescription }
   }

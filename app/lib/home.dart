@@ -379,18 +379,23 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (mounted && id != null) await _saveSettings(selected: id);
   }
 
-  Future<String?> _pickProfile(String? selected, {bool useMain = false}) =>
-      showModalBottomSheet<String>(
-        context: context,
-        isScrollControlled: true,
-        useSafeArea: true,
-        showDragHandle: true,
-        builder: (_) => _ProfilePicker(
-          servers: _servers,
-          selected: selected,
-          useMain: useMain,
-        ),
-      );
+  Future<String?> _pickProfile(
+    String? selected, {
+    bool useMain = false,
+    List<Server>? candidates,
+    String? title,
+  }) => showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => _ProfilePicker(
+      servers: candidates ?? _servers,
+      selected: selected,
+      useMain: useMain,
+      title: title,
+    ),
+  );
 
   String _serverName(String id) {
     for (final server in _servers) {
@@ -475,6 +480,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }) async {
     if (_validating || _importing) return 'Дождитесь завершения загрузки.';
     final canSwitch =
+        via == null &&
         selected != null &&
         selected != _selected &&
         !_pendingReconnect &&
@@ -653,12 +659,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         servers: _chainServers,
         entries: _servers,
         via: _via,
+        primary: _selected,
+        pick: (id, servers, title) =>
+            _pickProfile(id, candidates: servers, title: title),
         save: _saveChain,
       ),
     );
   }
 
-  Future<String?> _saveChain(String exit, String entry) async {
+  Future<String?> _saveChain(
+    String exit,
+    String entry,
+    bool makePrimary,
+  ) async {
     final next = {..._via};
     if (entry.isEmpty) {
       next.remove(exit);
@@ -673,7 +686,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         id = next[id];
       }
     }
-    return _saveSettings(via: next, inline: true);
+    return _saveSettings(
+      via: next,
+      selected: makePrimary && entry.isNotEmpty ? exit : null,
+      inline: true,
+    );
   }
 
   Future<void> _editScope() async {
@@ -911,10 +928,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       color: Colors.white,
                     ),
                   ),
-                  subtitle: Text(
-                    selected.serverLabel,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: connectionDetail,
+                  subtitle: DefaultTextStyle(
+                    style:
+                        theme.textTheme.bodySmall?.copyWith(
+                          color: connectionDetail,
+                        ) ??
+                        const TextStyle(color: connectionDetail),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(selected.serverLabel),
+                        if (_via[selected.id] case final String entry)
+                          Text('Через ${_serverName(entry)}'),
+                      ],
                     ),
                   ),
                   trailing: const Icon(
@@ -1261,7 +1287,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (_refreshingSubscription == item.id) return null;
     final error = _refreshErrors[item.id];
     if (error != null) return error;
-    if (!item.refreshFailed) return item.refreshIssue;
+    if (!item.refreshFailed) return null;
     final issue = item.refreshIssue ?? 'Обновление не удалось.';
     return '$issue Список сохранён.';
   }
@@ -1462,7 +1488,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           if (probing || refreshing) const LinearProgressIndicator(),
           if (_refreshError(subscription) case final String message)
-            _inlineError(message),
+            _inlineError(message)
+          else if (expanded && !refreshing && subscription.refreshIssue != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+              child: Text(
+                subscription.refreshIssue!,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
           if (_probeError == subscription.id)
             _inlineError('Не удалось измерить задержку'),
           if (expanded) ...[
@@ -1631,7 +1667,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       Card(
         child: ListTile(
           leading: const Icon(Icons.link_rounded),
-          title: const Text('Профиль через профиль'),
+          title: const Text('Цепочки профилей'),
           subtitle: Text(
             _via.isEmpty
                 ? (_servers.length < 2
@@ -1730,11 +1766,13 @@ class _ProfilePicker extends StatefulWidget {
     required this.servers,
     required this.selected,
     this.useMain = false,
+    this.title,
   });
 
   final List<Server> servers;
   final String? selected;
   final bool useMain;
+  final String? title;
 
   @override
   State<_ProfilePicker> createState() => _ProfilePickerState();
@@ -1763,7 +1801,10 @@ class _ProfilePickerState extends State<_ProfilePicker> {
           child: Column(
             children: [
               _PageTitle(
-                widget.useMain ? 'VPN-профиль правила' : 'Основной профиль',
+                widget.title ??
+                    (widget.useMain
+                        ? 'VPN-профиль правила'
+                        : 'Основной профиль'),
               ),
               if (widget.useMain)
                 ListTile(

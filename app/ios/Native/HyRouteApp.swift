@@ -391,7 +391,7 @@ private struct SubscriptionsPage: View {
                 Text(item.name).font(.headline).foregroundStyle(HyStyle.ink)
                 Text("Серверов: \(item.servers.filter { $0.missing != true }.count)")
                   .font(.footnote).foregroundStyle(HyStyle.muted)
-                if let message = client.refreshIssue(item) {
+                if let message = client.refreshError(item) {
                   Text(message).font(.footnote).foregroundStyle(HyStyle.failure)
                 }
               }
@@ -498,10 +498,13 @@ struct SubscriptionPage: View {
         HStack(spacing: 8) { subscriptionActions(item, singleLine: true) }
         VStack(spacing: 8) { subscriptionActions(item, singleLine: false) }
       }
-      if let message = client.refreshIssue(item) {
+      if let message = client.refreshError(item) {
         Text(message)
           .font(.subheadline).foregroundStyle(HyStyle.failure)
           .accessibilityIdentifier("subscription-refresh-error")
+      } else if client.refreshingSubscription != item.id, let note = item.refreshIssue {
+        Text(note).font(.footnote).foregroundStyle(HyStyle.muted)
+          .accessibilityIdentifier("subscription-refresh-note")
       }
       if measurements.failedSubscription == id {
         Text(measurements.failureMessage).font(.subheadline).foregroundStyle(HyStyle.failure)

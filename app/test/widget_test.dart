@@ -461,6 +461,39 @@ void main() {
     expect(find.text('Сайт без VPN'), findsOneWidget);
   });
 
+  testWidgets('shows a partial refresh note only in subscription details', (
+    tester,
+  ) async {
+    const note =
+        'Серверы обновлены. Для автовыбора остались прежние настройки.';
+    final core = _TestCore()
+      ..state = const ClientState(
+        subscriptions: [
+          Subscription(
+            id: 'partial',
+            title: 'Моя подписка',
+            canRefresh: true,
+            refreshIssue: note,
+            servers: [
+              Server(id: 'demo', name: 'Рабочий сервер', protocol: 'VLESS'),
+            ],
+          ),
+        ],
+      );
+    await _openApp(tester, core: core);
+    expect(find.text('Моя подписка'), findsOneWidget);
+    expect(find.text(note), findsNothing);
+    await _tap(tester, 'Подписки');
+    expect(find.text(note), findsNothing);
+    await _tap(tester, 'Моя подписка');
+    final message = find.text(note);
+    expect(message, findsOneWidget);
+    expect(
+      tester.widget<Text>(message).style?.color,
+      Theme.of(tester.element(message)).colorScheme.onSurfaceVariant,
+    );
+  });
+
   testWidgets('shows quota and failed refresh while retaining the server', (
     tester,
   ) async {
@@ -764,16 +797,70 @@ void main() {
     },
   );
 
+  testWidgets('finds Gecko and makes the exit primary with its VLESS entry', (
+    tester,
+  ) async {
+    final core = _TestCore()
+      ..state = const ClientState(
+        settings: ClientSettings(selected: 'bridge'),
+        subscriptions: [
+          Subscription(
+            id: 'test',
+            title: 'Серверы VPN',
+            servers: [
+              Server(
+                id: 'bridge',
+                name: 'Мост',
+                protocol: 'VLESS',
+                transportLabel: 'VLESS / REALITY / TCP',
+              ),
+              Server(
+                id: 'exit',
+                name: 'Швеция',
+                protocol: 'Hysteria 2',
+                transportLabel: 'HYSTERIA2 / GECKO / UDP',
+              ),
+            ],
+          ),
+        ],
+      );
+    await _openApp(tester, core: core);
+    await _tap(tester, 'Правила');
+    await _tap(tester, 'Настройки');
+    await _tap(tester, 'Цепочки профилей');
+    await _tap(tester, 'Выходной профиль');
+    await tester.enterText(find.byType(TextField), 'gecko');
+    await tester.pumpAndSettle();
+    expect(find.text('Мост'), findsNothing);
+    await _tap(tester, 'Швеция');
+    await _tap(tester, 'Подключать через');
+    expect(find.text('Швеция'), findsNothing);
+    await _tap(tester, 'Мост');
+    expect(find.textContaining('пропускать UDP'), findsOneWidget);
+    await _tap(tester, 'Сделать выходной профиль основным');
+    await _tap(tester, 'Сохранить');
+    expect(core.state.settings.selected, 'exit');
+    expect(core.state.settings.via, {'exit': 'bridge'});
+    await _tap(tester, 'Главная');
+    final primary = find.byKey(const ValueKey('primary-profile'));
+    for (final label in ['Швеция', 'Через Мост', 'HYSTERIA2 / GECKO / UDP']) {
+      expect(
+        find.descendant(of: primary, matching: find.text(label)),
+        findsOneWidget,
+      );
+    }
+  });
+
   testWidgets('sets a profile chain and Android app scope', (tester) async {
     final core = await _openApp(tester);
     await _importTestSubscription(tester);
     await _tap(tester, 'Правила');
     await _tap(tester, 'Настройки');
-    await _tap(tester, 'Профиль через профиль');
+    await _tap(tester, 'Цепочки профилей');
     await tester.tap(find.byKey(const ValueKey('chain-exit')));
     await tester.pumpAndSettle();
     await _tap(tester, 'Нидерланды');
-    await _tap(tester, 'Без промежуточного профиля');
+    await _tap(tester, 'Подключать через');
     await _tap(tester, 'Финляндия');
     await _tap(tester, 'Сохранить');
     expect(find.text('Нидерланды через Финляндия'), findsOneWidget);

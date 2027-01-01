@@ -25,6 +25,14 @@ struct StateCompatibility {
       """#.utf8)
     let state = try JSONDecoder().decode(ClientState.self, from: old)
     precondition(state.subscriptions.first?.canRefresh == true)
+    let partial = try JSONDecoder().decode(Subscription.self, from: Data(#"""
+      {"id":"partial","servers":[],"refreshIssue":"Серверы обновлены."}
+      """#.utf8))
+    precondition(partial.refreshIssue == "Серверы обновлены." && partial.refreshError == nil)
+    let failed = try JSONDecoder().decode(Subscription.self, from: Data(#"""
+      {"id":"failed","servers":[],"refreshFailed":true,"refreshIssue":"HTTP 403."}
+      """#.utf8))
+    precondition(failed.refreshError == "HTTP 403. Список сохранён.")
     precondition(state.profiles.map(\.id) == ["auto", "server"])
     precondition(state.profiles.first?.transport == "VLESS · leastPing")
     precondition(state.selected?.id == "server")

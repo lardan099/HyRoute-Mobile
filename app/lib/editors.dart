@@ -120,7 +120,7 @@ class _SubscriptionEditorState extends State<SubscriptionEditor> {
                     onChanged: (_) => setState(() => _error = null),
                     decoration: const InputDecoration(
                       labelText: 'Ссылка или конфиг',
-                      hintText: 'https://…',
+                      hintText: 'https://… или happ://…',
                       alignLabelWithHint: true,
                     ),
                   ),
@@ -760,34 +760,25 @@ class _RuleEditorState extends State<RuleEditor> {
   }
 }
 
-List<DropdownMenuItem<String>> serverItems(
-  List<Server> servers, {
-  String? emptyLabel,
-}) {
-  return [
-    if (emptyLabel != null)
-      DropdownMenuItem(value: '', child: Text(emptyLabel)),
-    for (final server in servers)
-      DropdownMenuItem(
-        value: server.id,
-        child: Text(server.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-      ),
-  ];
-}
-
 class ChainEditor extends StatefulWidget {
   const ChainEditor({
     super.key,
     required this.servers,
     required this.entries,
     required this.via,
+    required this.primary,
+    required this.pick,
     required this.save,
   });
 
   final List<Server> servers;
   final List<Server> entries;
   final Map<String, String> via;
-  final Future<String?> Function(String exit, String entry) save;
+  final String? primary;
+  final Future<String?> Function(String? id, List<Server> servers, String title)
+  pick;
+  final Future<String?> Function(String exit, String entry, bool makePrimary)
+  save;
 
   @override
   State<ChainEditor> createState() => _ChainEditorState();
@@ -796,6 +787,7 @@ class ChainEditor extends StatefulWidget {
 class _ChainEditorState extends State<ChainEditor> {
   String? _exit;
   var _entry = '';
+  var _makePrimary = false;
   var _saving = false;
   String? _error;
 
@@ -804,7 +796,7 @@ class _ChainEditorState extends State<ChainEditor> {
       _saving = true;
       _error = null;
     });
-    final error = await widget.save(_exit!, entry);
+    final error = await widget.save(_exit!, entry, _makePrimary);
     if (!mounted) return;
     if (error == null) {
       Navigator.pop(context);
@@ -821,7 +813,10 @@ class _ChainEditorState extends State<ChainEditor> {
     final entries = widget.entries
         .where((server) => server.id != _exit)
         .toList();
-    final entryExists = entries.any((server) => server.id == _entry);
+    final entry = entries.where((server) => server.id == _entry).firstOrNull;
+    final exit = widget.servers
+        .where((server) => server.id == _exit)
+        .firstOrNull;
     final saved = widget.via[_exit];
     return PopScope(
       canPop: !_saving,
@@ -831,39 +826,69 @@ class _ChainEditorState extends State<ChainEditor> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            DropdownButtonFormField<String>(
+            ListTile(
               key: const ValueKey('chain-exit'),
-              isExpanded: true,
-              initialValue: _exit,
-              hint: const Text('Выбрать выходной профиль'),
-              decoration: const InputDecoration(labelText: 'Выходной профиль'),
-              items: serverItems(widget.servers),
-              onChanged: _saving
-                  ? null
-                  : (value) => setState(() {
-                      _exit = value!;
-                      _entry = widget.via[_exit] ?? '';
-                      _error = null;
-                    }),
-            ),
-            const SizedBox(height: 12),
-            DropdownButtonFormField<String>(
-              key: ValueKey(_exit),
-              isExpanded: true,
-              initialValue: entryExists ? _entry : '',
-              decoration: const InputDecoration(labelText: 'Подключать через'),
-              items: serverItems(
-                entries,
-                emptyLabel: 'Без промежуточного профиля',
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Выходной профиль'),
+              subtitle: Text(
+                exit == null ? 'Выбрать' : '${exit.name}\n${exit.serverLabel}',
               ),
-              onChanged: _saving || _exit == null
-                  ? null
-                  : (value) => setState(() {
-                      _entry = value!;
-                      _error = null;
-                    }),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              enabled: !_saving,
+              onTap: () async {
+                final id = await widget.pick(
+                  _exit,
+                  widget.servers,
+                  'Выходной профиль',
+                );
+                if (!mounted || id == null || id == _exit) return;
+                setState(() {
+                  _exit = id;
+                  _entry = widget.via[id] ?? '';
+                  _makePrimary = false;
+                  _error = null;
+                });
+              },
             ),
-            if (!entryExists && _entry.isNotEmpty)
+            ListTile(
+              key: const ValueKey('chain-entry'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Подключать через'),
+              subtitle: Text(
+                entry == null
+                    ? 'Выбрать входной сервер'
+                    : '${entry.name}\n${entry.serverLabel}',
+              ),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              enabled: !_saving && exit != null && entries.isNotEmpty,
+              onTap: () async {
+                final id = await widget.pick(
+                  _entry,
+                  entries,
+                  'Входной профиль',
+                );
+                if (!mounted || id == null) return;
+                setState(() {
+                  _entry = id;
+                  _error = null;
+                });
+              },
+            ),
+            if (exit != null && exit.id != widget.primary)
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Сделать выходной профиль основным'),
+                value: _makePrimary,
+                onChanged: _saving
+                    ? null
+                    : (value) => setState(() => _makePrimary = value),
+              ),
+            if (exit?.protocol == 'Hysteria 2')
+              Text(
+                'Для Hysteria 2 первый сервер должен пропускать UDP.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            if (entry == null && _entry.isNotEmpty)
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: Text('Первый профиль недоступен. Выберите замену.'),
@@ -895,7 +920,10 @@ class _ChainEditorState extends State<ChainEditor> {
             ),
           FilledButton(
             onPressed:
-                _saving || _exit == null || !entryExists || saved == _entry
+                _saving ||
+                    exit == null ||
+                    entry == null ||
+                    (saved == _entry && !_makePrimary)
                 ? null
                 : () => _save(_entry),
             child: Text(_saving ? 'Сохраняем…' : 'Сохранить'),

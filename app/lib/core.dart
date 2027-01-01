@@ -172,7 +172,9 @@ class PlatformCore
     final uri = Uri.tryParse(input);
     final result = await _channel.invokeMethod<String>('importSubscription', {
       'input': input,
-      'fromUrl': uri?.scheme == 'https' && !input.contains(RegExp(r'\s')),
+      // A happ:// link is a subscription encrypted for the Happ app.
+      'fromUrl': (uri?.scheme == 'https' || uri?.scheme == 'happ') &&
+          !input.contains(RegExp(r'\s')),
     });
     return ClientState.decode(result);
   }

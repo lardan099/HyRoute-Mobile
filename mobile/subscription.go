@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lardan099/hyroute-mobile/internal/happ"
 	"github.com/lardan099/hyroute-mobile/internal/hy2uri"
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
 	"github.com/lardan099/hyroute-mobile/internal/subscription"
@@ -55,7 +56,13 @@ func fetchSubscription(client *http.Client, rawURL string) (string, error) {
 }
 
 func fetchSubscriptionContext(ctx context.Context, client *http.Client, rawURL string) (string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
+	// A happ:// link is a subscription encrypted for the Happ app: what
+	// it carries is downloaded; the saved URL stays the happ link.
+	target, err := happ.Resolve(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil || request.URL.Hostname() == "" || request.URL.Scheme != "https" {
 		return "", errors.New("нужна ссылка подписки https://")
 	}
@@ -210,6 +217,8 @@ func SubscriptionImportMessage(raw string) string {
 		return "Ответ подписки больше 5 МБ."
 	case strings.HasPrefix(raw, "ответ подписки оборван"):
 		return "Загрузка подписки прервалась."
+	case strings.HasPrefix(raw, "не удалось расшифровать ссылку happ"):
+		return "Не удалось расшифровать ссылку Happ. Скопируйте её целиком или попросите у сервиса обычную ссылку https://."
 	case strings.HasPrefix(raw, "нужна ссылка подписки https://"):
 		return "Вставьте защищённую HTTPS-ссылку на подписку."
 	case strings.HasPrefix(raw, "пропущено серверов"):
