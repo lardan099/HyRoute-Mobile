@@ -1033,6 +1033,12 @@ final class Client: ObservableObject, VPNCommandTarget {
   }
 
   private func applySettingsChange(_ updated: ClientState) async {
+    for item in updated.subscriptions where refreshErrors.contains(item.id) {
+      if let previous = state.subscriptions.first(where: { $0.id == item.id }),
+         item.completedRefresh(after: previous) {
+        refreshErrors.remove(item.id)
+      }
+    }
     state = updated
     stateRevision += 1
     await checkAppliedSettings()

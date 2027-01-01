@@ -188,6 +188,11 @@ struct Subscription: Decodable, Identifiable {
   let refreshFailed: Bool?
   let refreshIssue: String?
 
+  func completedRefresh(after previous: Subscription) -> Bool {
+    id == previous.id && refreshFailed != true && refreshIssue == nil &&
+      (refreshedAt ?? 0) > (previous.refreshedAt ?? 0)
+  }
+
   var refreshError: String? {
     guard refreshFailed == true else { return nil }
     return (refreshIssue ?? "Обновление не удалось.") + " Список сохранён."

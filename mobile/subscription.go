@@ -221,7 +221,8 @@ func SubscriptionImportMessage(raw string) string {
 		return "Не удалось расшифровать ссылку Happ. Скопируйте её целиком или попросите у сервиса обычную ссылку https://."
 	case strings.HasPrefix(raw, "нужна ссылка подписки https://"):
 		return "Вставьте защищённую HTTPS-ссылку на подписку."
-	case strings.HasPrefix(raw, "пропущено серверов"):
+	case strings.HasPrefix(raw, "нет серверов с проверкой подлинности:"),
+		strings.HasPrefix(raw, "пропущено серверов"):
 		return "В подписке нет серверов с проверкой подлинности TLS."
 	default:
 		return "В подписке не найдено поддерживаемых серверов Hysteria 2 или VLESS."

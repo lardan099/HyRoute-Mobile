@@ -134,11 +134,31 @@ class _DiagnosticsTestCore extends _TestCore
 class _LiveTestCore extends _InlineDiagnosticsTestCore
     implements LiveServerControl {
   final applied = <String?>[];
+  String? active;
+
+  @override
+  Future<void> startVpn() async {
+    await super.startVpn();
+    active = state.settings.selected;
+  }
+
+  @override
+  Future<void> stopVpn() async {
+    await super.stopVpn();
+    active = null;
+  }
+
+  @override
+  Future<String?> activeVPNServer() async => active;
 
   @override
   Future<bool> switchVPNServer() async {
     applied.add(state.settings.selected);
-    return state.settings.selected == 'two';
+    if (state.settings.splitDns != null || state.settings.selected != 'two') {
+      return false;
+    }
+    active = state.settings.selected;
+    return true;
   }
 }
 
@@ -194,6 +214,45 @@ class _MaintenanceTestCore extends _DiagnosticsTestCore
     importedKind = kind;
     sources[kind == 'geosite' ? 'site' : 'ip'] = 'file';
     return true;
+  }
+}
+
+class _TLSRejectionCore extends _TestCore {
+  static const reason = 'В подписке нет серверов с проверкой подлинности TLS.';
+
+  @override
+  Future<ClientState> importSubscription(String input) async {
+    throw PlatformException(code: 'subscription', message: reason);
+  }
+
+  @override
+  Future<ClientState> refreshSubscription(String id) async {
+    return state = ClientState.decode(
+      jsonEncode({
+        'subscriptions': [
+          {
+            'id': id,
+            'title': 'Тестовая подписка',
+            'canRefresh': true,
+            'refreshedAt': 10,
+            'attemptedAt': 20,
+            'refreshFailed': true,
+            'refreshIssue': reason,
+            'servers': [
+              {'id': 'old', 'name': 'Прежний узел', 'protocol': 'vless'},
+            ],
+          },
+        ],
+        'settings': {'selected': 'old'},
+      }),
+    );
+  }
+}
+
+class _RefreshFailureCore extends _MaintenanceTestCore {
+  @override
+  Future<ClientState> refreshSubscription(String id) async {
+    throw PlatformException(code: 'storage');
   }
 }
 
@@ -460,6 +519,81 @@ void main() {
     expect(core.checkedAddress, 'example.org');
     expect(find.text('Сайт без VPN'), findsOneWidget);
   });
+
+  testWidgets('shows the safe TLS reason on import and refresh', (
+    tester,
+  ) async {
+    final core = _TLSRejectionCore()
+      ..state = const ClientState(
+        settings: ClientSettings(selected: 'old'),
+        subscriptions: [
+          Subscription(
+            id: 'work',
+            title: 'Тестовая подписка',
+            canRefresh: true,
+            refreshedAt: 10,
+            servers: [
+              Server(id: 'old', name: 'Прежний узел', protocol: 'VLESS'),
+            ],
+          ),
+        ],
+      );
+    await _openApp(tester, core: core);
+    await tester.tap(find.byTooltip('Обновить подписку'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('${_TLSRejectionCore.reason} Список сохранён.'),
+      findsOneWidget,
+    );
+    expect(core.state.subscriptions.single.refreshedAt, 10);
+    expect(core.state.settings.selected, 'old');
+    await _submitTestSubscription(tester);
+    expect(find.text(_TLSRejectionCore.reason), findsOneWidget);
+  });
+
+  testWidgets(
+    'manual refresh error waits for a newer complete update of its ID',
+    (tester) async {
+      const error =
+          'Подписку не удалось сохранить. Проверьте хранилище устройства.';
+      Subscription item(String id, int timestamp, {String? issue}) =>
+          Subscription(
+            id: id,
+            title: id,
+            canRefresh: true,
+            refreshedAt: timestamp,
+            attemptedAt: timestamp,
+            refreshIssue: issue,
+            servers: [Server(id: id, name: 'Узел $id', protocol: 'VLESS')],
+          );
+      final core = _RefreshFailureCore()
+        ..state = ClientState(
+          subscriptions: [item('first', 10), item('other', 10)],
+        );
+      await _openApp(tester, core: core);
+      await tester.tap(find.byTooltip('Обновить подписку').first);
+      await tester.pumpAndSettle();
+      expect(find.text(error), findsOneWidget);
+      Future<void> resume(Subscription first, int other) async {
+        core.state = ClientState(subscriptions: [first, item('other', other)]);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await resume(item('first', 10), 10);
+      expect(find.text(error), findsOneWidget);
+      await resume(item('first', 10), 11);
+      expect(find.text(error), findsOneWidget);
+      await resume(item('first', 12, issue: 'Частичное обновление'), 11);
+      expect(find.text(error), findsOneWidget);
+      await resume(item('first', 13), 11);
+      expect(find.text(error), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('shows a partial refresh note only in subscription details', (
     tester,
@@ -1078,6 +1212,50 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final split in [true, false]) {
+    testWidgets('live selection survives Home remount (split DNS $split)', (
+      tester,
+    ) async {
+      final core = _LiveTestCore()
+        ..state = ClientState(
+          settings: ClientSettings(
+            selected: 'one',
+            splitDns: split
+                ? const SplitDns('1.1.1.1', '8.8.8.8', ['example.org'])
+                : null,
+          ),
+          subscriptions: const [
+            Subscription(
+              id: 'work',
+              servers: [
+                Server(id: 'one', name: 'Первый', protocol: 'VLESS'),
+                Server(id: 'two', name: 'Второй', protocol: 'Hysteria 2'),
+              ],
+            ),
+          ],
+        );
+      final apply = find.text('Применить настройки');
+      await _openApp(tester, core: core);
+      await _tap(tester, 'Подключить VPN');
+      await tester.tap(find.byKey(const ValueKey('home-server-two')));
+      await tester.pumpAndSettle();
+      expect(core.state.settings.selected, 'two');
+      expect(core.active, split ? 'one' : 'two');
+      expect(apply, split ? findsOneWidget : findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _openApp(tester, core: core);
+      expect(core.starts, 1);
+      expect(core.stops, 0);
+      expect(core.applied, ['two']);
+      expect(apply, split ? findsOneWidget : findsNothing);
+      await _tap(tester, 'Отключить VPN');
+      await _tap(tester, 'Подключить VPN');
+      expect(core.active, 'two');
+      expect(apply, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('keeps the VPN up and offers reconnect only on refusal', (
     tester,

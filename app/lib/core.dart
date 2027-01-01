@@ -16,6 +16,7 @@ abstract interface class ClientCore {
 
 abstract interface class LiveServerControl {
   Future<bool> switchVPNServer();
+  Future<String?> activeVPNServer();
 }
 
 abstract interface class VPNControl {
@@ -107,6 +108,10 @@ class PlatformCore
   @override
   Future<bool> switchVPNServer() async =>
       await _channel.invokeMethod<bool>('switchVPNServer') ?? false;
+
+  @override
+  Future<String?> activeVPNServer() =>
+      _channel.invokeMethod<String>('activeVPNServer');
 
   @override
   bool get supportsAndroidRules =>

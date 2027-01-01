@@ -10,6 +10,61 @@ import (
 	"time"
 )
 
+func TestTLSRejectionMessageOnImportAndRefresh(t *testing.T) {
+	const insecure = "hy2://dummy-password@unverified.example:443?insecure=1\nvmess://unsupported"
+	const message = "В подписке нет серверов с проверкой подлинности TLS."
+	_, issue := AddClientSubscription("", insecure, false)
+	if issue == nil || !strings.HasPrefix(issue.Error(), "нет серверов с проверкой подлинности") {
+		t.Fatalf("unexpected import result: %v", issue)
+	}
+	if got := SubscriptionImportMessage(issue.Error()); got != message {
+		t.Errorf("unsafe or generic import reason: %q", got)
+	}
+	raw, err := AddClientSubscription("", "hy2://fixture@old.example:443#Old", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := decodeClientState(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1795500000, 0)
+	old := state.Subscriptions[0]
+	old.URL, old.RefreshedAt = "https://example.test/private-token", now.Add(-48*time.Hour).Unix()
+	state.Subscriptions[0] = old
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(string) (string, error) { return ImportSubscription([]byte(insecure)) }
+	for _, automatic := range []bool{false, true} {
+		var updated string
+		if automatic {
+			updated, err = autoRefreshSubscriptions(context.Background(), string(data), now,
+				func(_ context.Context, url string) (string, error) { return fetch(url) })
+		} else {
+			updated, err = attemptClientSubscriptionRefresh(state, 0, now, fetch)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := decodeClientState(updated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := saved.Subscriptions[0]
+		if !item.RefreshFailed || item.RefreshedAt != old.RefreshedAt || item.AttemptedAt != now.Unix() ||
+			!reflect.DeepEqual(old.Snapshot, item.Snapshot) || saved.Settings.Selected != state.Settings.Selected {
+			t.Fatal("rejected update changed the last working subscription")
+		}
+		view, err := ClientStateView(updated)
+		if err != nil || !strings.Contains(view, message) || strings.Contains(view, "private-token") ||
+			strings.Contains(view, "dummy-password") || strings.Contains(view, "unverified.example") {
+			t.Errorf("automatic=%t: incorrect client diagnostic %q", automatic, item.RefreshIssue)
+		}
+	}
+}
+
 func TestAutomaticSubscriptionRefreshPreservesFailuresAndLocalInputs(t *testing.T) {
 	const server = "vless://test-user@regular.example:443?security=tls#Regular"
 	raw, err := AddClientSubscription("", server, false)

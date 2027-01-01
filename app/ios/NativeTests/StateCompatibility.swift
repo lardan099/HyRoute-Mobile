@@ -33,6 +33,18 @@ struct StateCompatibility {
       {"id":"failed","servers":[],"refreshFailed":true,"refreshIssue":"HTTP 403."}
       """#.utf8))
     precondition(failed.refreshError == "HTTP 403. Список сохранён.")
+    let tls = try JSONDecoder().decode(Subscription.self, from: Data(#"""
+      {"id":"a","servers":[],"refreshedAt":10,"refreshFailed":true,"refreshIssue":"В подписке нет серверов с проверкой подлинности TLS."}
+      """#.utf8))
+    precondition(tls.refreshError == "В подписке нет серверов с проверкой подлинности TLS. Список сохранён.")
+    let snapshots = try JSONDecoder().decode([Subscription].self, from: Data(#"""
+      [{"id":"b","servers":[],"refreshedAt":20},
+       {"id":"a","servers":[],"refreshedAt":10},
+       {"id":"a","servers":[],"refreshedAt":20,"refreshIssue":"Частичное обновление"},
+       {"id":"a","servers":[],"refreshedAt":20,"refreshFailed":true},
+       {"id":"a","servers":[],"refreshedAt":20}]
+      """#.utf8))
+    precondition(snapshots.map { $0.completedRefresh(after: tls) } == [false, false, false, false, true])
     precondition(state.profiles.map(\.id) == ["auto", "server"])
     precondition(state.profiles.first?.transport == "VLESS · leastPing")
     precondition(state.selected?.id == "server")

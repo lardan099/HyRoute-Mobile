@@ -754,6 +754,11 @@ func testLiveSwitch(t *testing.T, android bool, a, b hysteria.Profile, url strin
 	}
 	vpnRuntime.session = s
 	vpnRuntime.Unlock()
+	defer func() {
+		if ActiveVPNServer() != "" {
+			t.Error("stopped session retained its active profile")
+		}
+	}()
 	defer s.Stop()
 	if !android {
 		s.SetTrafficLogging(true)
@@ -786,12 +791,17 @@ func testLiveSwitch(t *testing.T, android bool, a, b hysteria.Profile, url strin
 	first := client()
 	check(first, "hyroute-vpn-test")
 	state.Settings.Selected = b.ID
+	state.Settings.SplitDNS = &splitDNSSettings{}
+	if SwitchVPNServer(encodeNetworkTestState(t, state)) || ActiveVPNServer() != a.ID {
+		t.Fatal("split DNS refusal changed the active profile")
+	}
+	state.Settings.SplitDNS = nil
 	state.Settings.Routing = json.RawMessage(`{"defaultAction":"direct"}`)
 	if SwitchVPNServer(encodeNetworkTestState(t, state)) {
 		t.Fatal("accepted routing changes")
 	}
 	state.Settings.Routing = json.RawMessage(`{"defaultAction":"tunnel","rules":[],"viaProfiles":{}}`)
-	if !SwitchVPNServer(encodeNetworkTestState(t, state)) {
+	if !SwitchVPNServer(encodeNetworkTestState(t, state)) || ActiveVPNServer() != b.ID {
 		t.Fatal("selection rejected")
 	}
 	check(first, "hyroute-vpn-test")

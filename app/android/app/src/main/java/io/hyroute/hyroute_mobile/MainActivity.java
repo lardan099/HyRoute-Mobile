@@ -185,6 +185,9 @@ public class MainActivity extends FlutterActivity {
                 case "switchVPNServer":
                     result.success(Mobile.switchVPNServer(store.read()));
                     break;
+                case "activeVPNServer":
+                    result.success(Mobile.activeVPNServer());
+                    break;
                 case "vpnStatus":
                     result.success(HyRouteVpnService.status());
                     break;

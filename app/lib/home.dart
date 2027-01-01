@@ -167,7 +167,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _loadState();
     if (_vpn != null) {
-      _readVPNStatus();
       _vpnTimer = Timer.periodic(
         const Duration(seconds: 1),
         (_) => _readVPNStatus(),
@@ -227,13 +226,30 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   Future<void> _readVPNStatus() async {
     final vpn = _vpn;
-    if (vpn == null) return;
+    if (vpn == null || _loading) return;
     try {
       final status = await vpn.vpnStatus();
       if (mounted && status != _vpnStatus) {
+        // A recreated Home knows the saved choice, but the running tunnel
+        // may have rejected that choice. Never switch or restart on restore.
+        String? active;
+        final control = widget.core;
+        if (status == 'on' && control is LiveServerControl) {
+          try {
+            active = await (control as LiveServerControl).activeVPNServer();
+          } on MissingPluginException {
+            // Older native clients only expose the VPN status.
+          } on PlatformException {
+            // An unavailable profile ID is not a tunnel failure.
+          }
+          if (!mounted || status == _vpnStatus) return;
+        }
         setState(() {
           _vpnStatus = status;
-          if (status == 'off' && !_changingVpn) {
+          if (active != null && active.isNotEmpty && active != _selected) {
+            _pendingReconnect = true;
+          }
+          if (status == 'off') {
             _pendingReconnect = false;
             _reconnectError = null;
           }
@@ -310,6 +326,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+    if (mounted) unawaited(_readVPNStatus());
     if (mounted &&
         !_storageFailed &&
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
@@ -319,6 +336,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   void _restore(ClientState state) {
     _stateRevision++;
+    if (_refreshErrors.isNotEmpty) {
+      for (final item in state.subscriptions) {
+        if (!_refreshErrors.containsKey(item.id) ||
+            item.refreshFailed ||
+            item.refreshIssue != null) {
+          continue;
+        }
+        final old = _subscriptions.where((s) => s.id == item.id).firstOrNull;
+        if ((item.refreshedAt ?? 0) > (old?.refreshedAt ?? 0)) {
+          _refreshErrors.remove(item.id);
+        }
+      }
+    }
     _subscriptions = state.subscriptions;
     _routingProfiles = state.routingProfiles;
     _serverGroups = state.serverGroups;

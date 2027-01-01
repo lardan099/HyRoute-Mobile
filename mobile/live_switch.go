@@ -31,6 +31,18 @@ func (s clientState) switchKey(routingJSON []byte, android bool) [32]byte {
 	return sha256.Sum256(data)
 }
 
+// ActiveVPNServer returns the profile ID currently used for new flows.
+// It can differ from the saved selection until the VPN is restarted.
+func ActiveVPNServer() string {
+	vpnRuntime.Lock()
+	defer vpnRuntime.Unlock()
+	if s := vpnRuntime.session; s != nil {
+		r := s.instance.GetFeature(routing.RouterType()).(*vpnFlowRouter)
+		return r.active.Load().selected
+	}
+	return ""
+}
+
 // SwitchVPNServer applies a selection-only change. False leaves the current
 // route intact and tells the app to keep its normal reconnect action available.
 func SwitchVPNServer(raw string) bool {
