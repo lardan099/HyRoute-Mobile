@@ -105,7 +105,7 @@ private struct RootView: View {
             panel(.home) {
               if previewScreen == "vpn-log" { VPNJournalPage(client: client) }
               else if previewScreen == "traffic" { TrafficJournalPage(client: client) }
-              else { Dashboard(client: client, measurements: measurements) }
+              else { Dashboard(client: client, measurements: measurements, isCurrent: tab == .home) }
             }
             panel(.subscriptions) {
               if previewScreen == "servers", let id = client.state.subscriptions.first?.id {

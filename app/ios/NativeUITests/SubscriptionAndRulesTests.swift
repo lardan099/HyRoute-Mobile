@@ -338,6 +338,45 @@ final class SubscriptionAndRulesTests: XCTestCase {
     XCTAssertEqual(result.label, "42 мс")
   }
 
+  func testDashboardProbeErrorFloatsAndDismisses() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment["HYROUTE_LAYOUT_PREVIEW"] = "connected"
+    app.launchEnvironment["HYROUTE_UI_TEST"] = "1"
+    app.launchEnvironment["HYROUTE_FAIL_PROBE"] = "1"
+    app.launch()
+    let check = app.buttons["dashboard-probe-current"]
+    XCTAssertTrue(check.waitForExistence(timeout: 10))
+    let position = check.frame.minY
+    tap(check)
+    let message = app.staticTexts["dashboard-error"]
+    XCTAssertTrue(message.waitForExistence(timeout: 4))
+    XCTAssertTrue(message.label.contains("Замер прерван"))
+    XCTAssertLessThan(message.frame.minY, position)
+    XCTAssertEqual(check.frame.minY, position, accuracy: 1)
+    tap(app.buttons["dashboard-dismiss-error"])
+    XCTAssertTrue(message.waitForNonExistence(timeout: 3))
+    tap(check)
+    XCTAssertTrue(message.waitForExistence(timeout: 4))
+    XCTAssertTrue(message.waitForNonExistence(timeout: 13))
+    XCTAssertEqual(check.frame.minY, position, accuracy: 1)
+  }
+
+  func testDashboardCurrentProbeReopensSelectedList() {
+    let app = launch(screen: "connected")
+    let toggle = app.buttons["dashboard-toggle-all"]
+    let profile = app.buttons["dashboard-profile-fi"]
+    tap(toggle)
+    XCTAssertFalse(profile.exists)
+    tap(app.buttons["dashboard-probe-current"])
+    let measured = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "33 мс"), object: profile)
+    XCTAssertEqual(XCTWaiter.wait(for: [measured], timeout: 10), .completed)
+    tap(toggle)
+    XCTAssertEqual(app.buttons["dashboard-probe-current"].value as? String, "33 мс")
+    tap(toggle)
+    XCTAssertEqual(profile.value as? String, "33 мс")
+  }
+
   func testEmptyHomeOffersImportWithoutShowingConnect() {
     let app = launch(screen: "empty")
     XCTAssertTrue(app.staticTexts["dashboard-vpn-status"].waitForExistence(timeout: 10))

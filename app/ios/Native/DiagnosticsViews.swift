@@ -1,3 +1,4 @@
+import Combine
 import NetworkExtension
 import SwiftUI
 import UIKit
@@ -75,6 +76,7 @@ final class SubscriptionMeasurements: ObservableObject {
   @Published private(set) var results: [String: [ProbeSnapshot.Row]] = [:]
   @Published private(set) var failedSubscription: String?
   private(set) var failureMessage = ""
+  let problems = PassthroughSubject<(String, String), Never>()
 
   func start(_ subscription: Subscription, profile: VPNProfile? = nil, diagnostic: Bool = false) {
     guard request == nil else { return }
@@ -111,7 +113,19 @@ final class SubscriptionMeasurements: ObservableObject {
         var current = try await handle.start()
         while !Task.isCancelled && request?.token == task.token {
           results.merge(Dictionary(grouping: current.results, by: \.profileId)) { _, updated in updated }
-          if current.done { break }
+          if current.done {
+            let failures = current.results.filter { !["ok", "cancelled"].contains($0.status) }
+            if let first = failures.first {
+              if current.results.count == 1 {
+                problems.send((first.name, first.label))
+              } else {
+                let name = client.state.subscriptions.first { $0.id == task.subscriptionID }?.name ?? "Замер"
+                let reason = failures.allSatisfy { $0.status == first.status } ? first.label : "Ошибка проверки"
+                problems.send((name, "\(reason) · \(failures.count) из \(current.results.count)"))
+              }
+            }
+            break
+          }
           try await Task.sleep(for: .milliseconds(400))
           current = try await handle.status()
         }
@@ -128,6 +142,8 @@ final class SubscriptionMeasurements: ObservableObject {
         }
         failureMessage = "Замер прерван. Повторите проверку."
         failedSubscription = task.subscriptionID
+        let name = client.state.subscriptions.first { $0.id == task.subscriptionID }?.name ?? "Замер"
+        problems.send((name, failureMessage))
       }
     }
   }

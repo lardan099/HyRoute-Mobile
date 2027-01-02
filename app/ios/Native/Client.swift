@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Foundation
 import NetworkExtension
@@ -251,7 +252,16 @@ final class Client: ObservableObject, VPNCommandTarget {
   @Published private(set) var autoReconnect = UserDefaults.standard.bool(forKey: "vpnAutoReconnect")
   @Published private(set) var blockOnDrop = UserDefaults.standard.bool(forKey: "vpnBlockOnDrop")
   @Published var error: String?
+  var connectedSince: Date? {
+    guard vpnStatus == .connected else { return nil }
+    #if targetEnvironment(simulator)
+    if let previewStart { return previewStart }
+    #endif
+    return manager?.connection.connectedDate
+  }
+
   @Published var vpnFailure: String?
+  let refreshProblems = PassthroughSubject<(String, String), Never>()
   @Published private(set) var refreshingSubscription: String?
   @Published private var refreshErrors: Set<String> = []
 
@@ -672,6 +682,9 @@ final class Client: ObservableObject, VPNCommandTarget {
   func probeHandle(scope: String, id: String) async throws -> ProbeHandle {
     #if targetEnvironment(simulator)
     if ProcessInfo.processInfo.environment["HYROUTE_UI_TEST"] == "1" {
+      if ProcessInfo.processInfo.environment["HYROUTE_FAIL_PROBE"] == "1" {
+        throw CoreError.invalidResult
+      }
       let profiles = scope != "subscription" ? state.profiles.filter { $0.id == id } :
         state.subscriptions.first { $0.id == id }?.servers.filter { $0.missing != true } ?? []
       let handle = ProbeHandle(snapshot: "", scope: scope, id: id, journal: "", session: nil)
@@ -801,6 +814,8 @@ final class Client: ObservableObject, VPNCommandTarget {
     return true
   }
 
+  private var previewStart: Date?
+
   func loadLayoutPreview() -> Bool {
     if ProcessInfo.processInfo.environment["HYROUTE_LAYOUT_PREVIEW"] == "empty" {
       ready = true
@@ -831,6 +846,13 @@ final class Client: ObservableObject, VPNCommandTarget {
     """
     guard let preview = try? JSONDecoder().decode(ClientState.self, from: Data(fixture.utf8)) else { return false }
     state = preview
+    if ProcessInfo.processInfo.environment["HYROUTE_LAYOUT_PREVIEW"] == "connected" {
+      state.settings.selected = "fi"
+      state.settings.routing.viaProfiles["fi"] = "auto"
+      state.settings.routing.viaProfiles["auto"] = nil
+      previewStart = Date.now.addingTimeInterval(-760)
+      vpnStatus = .connected
+    }
     if ProcessInfo.processInfo.environment["HYROUTE_TEST_LOGS"] == "1" ||
         ProcessInfo.processInfo.environment["HYROUTE_LAYOUT_PREVIEW"] == "traffic" {
       let now = Int64(Date.now.timeIntervalSince1970 * 1000)
@@ -891,11 +913,14 @@ final class Client: ObservableObject, VPNCommandTarget {
     guard !busy else { return }
     refreshingSubscription = id
     refreshErrors.remove(id)
-    defer { refreshingSubscription = nil }
     let updated = await change("", reportError: false) {
       try await self.core.refresh(id)
     }
     if !updated { refreshErrors.insert(id) }
+    refreshingSubscription = nil
+    if let item = state.subscriptions.first(where: { $0.id == id }), let issue = refreshError(item) {
+      refreshProblems.send((item.name, issue))
+    }
   }
 
   func select(_ id: String, reportError: Bool = true) async -> Bool {
@@ -1016,7 +1041,14 @@ final class Client: ObservableObject, VPNCommandTarget {
     defer { updatingAutomatically = false }
     let revision = stateRevision
     if let snapshot = try? await core.autoRefresh(), !busy, stateRevision == revision {
+      let previous = state.subscriptions
       await applySettingsChange(snapshot)
+      for item in snapshot.subscriptions {
+        guard let message = item.refreshError,
+              let old = previous.first(where: { $0.id == item.id }),
+              item.attemptedAt != old.attemptedAt || old.refreshError != message else { continue }
+        refreshProblems.send((item.name, message))
+      }
     }
     if !Task.isCancelled, let snapshot = try? await core.vpnState() {
       let previous = try? await core.geodataVersions()

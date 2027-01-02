@@ -10,50 +10,78 @@ struct Dashboard: View {
 
   private enum Destination: Hashable { case recovery, vpnJournal, trafficJournal }
 
+  let isCurrent: Bool
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+  @State private var expansions: [String: Bool] = [:]
+  @State private var notice: Notice?
+
+  private struct Notice: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+  }
+
   var body: some View {
-    let selectedID = client.state.selected?.id
-    return ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        connectionSummary
-        if !client.state.subscriptions.isEmpty {
-          HyHeading(text: "Серверы")
-          LazyVStack(alignment: .leading, spacing: 10) {
-            ForEach(client.state.subscriptions) { item in
-              DashboardSubscription(client: client, measurements: measurements, item: item, selectedID: selectedID)
-            }
-          }
-        }
+    let selected = client.state.selected
+    let items = client.state.subscriptions
+    let showPower = selected != nil || client.vpnStatus.isActiveTunnel
+    let compact = typeSize >= .xxLarge
+    return VStack(spacing: 0) {
+      if compact && showPower {
+        powerControl(compact: true).padding(.horizontal, 18).padding(.vertical, 6)
       }
-      .frame(maxWidth: 640)
-      .frame(maxWidth: .infinity)
-      .padding(.horizontal, 18)
-      .padding(.vertical, 12)
-    }
-    .accessibilityIdentifier("dashboard-scroll")
-    .safeAreaInset(edge: .bottom, spacing: 0) {
-      if client.state.selected != nil || client.vpnStatus.isActiveTunnel || client.vpnFailure != nil {
-        VStack(alignment: .leading, spacing: 8) {
-          if let message = client.vpnFailure {
-            Text(message).font(.subheadline).foregroundStyle(HyStyle.failure)
-              .fixedSize(horizontal: false, vertical: true)
-              .accessibilityIdentifier("dashboard-vpn-error")
+      ScrollView {
+        VStack(spacing: 0) {
+          if showPower && !compact {
+            powerControl(compact: false).padding(.vertical, 12)
           }
-          if client.state.selected != nil || client.vpnStatus.isActiveTunnel {
-            Button { Task { await client.toggleVPN() } } label: {
-              Label(client.vpnStatus.isActiveTunnel ? "Отключить VPN" : "Подключить VPN", systemImage: "power")
+          if let selected {
+            profilePicker(selected)
+          } else if !showPower {
+            emptyState
+          }
+          if !items.isEmpty {
+            listActions(items, selected: selected)
+            LazyVStack(alignment: .leading, spacing: 10) {
+              ForEach(items) { item in
+                DashboardSubscription(client: client, measurements: measurements,
+                  item: item, selectedID: selected?.id,
+                  expanded: expansion(item, selected: selected?.id), report: showNotice)
+              }
             }
-            .buttonStyle(HyButton(prominent: !client.vpnStatus.isActiveTunnel))
-            .disabled(client.vpnBusy || client.vpnStatus == .disconnecting || client.restartingVPN)
-            .accessibilityIdentifier("dashboard-vpn-button")
           }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 8)
-        .frame(maxWidth: 676)
+        .frame(maxWidth: 640)
         .frame(maxWidth: .infinity)
-        .background(HyStyle.canvas)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 16)
+      }
+      .accessibilityIdentifier("dashboard-scroll")
+    }
+    .overlay(alignment: .top) {
+      if let notice {
+        banner(notice)
+          .id(notice.id)
+          .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+          .task(id: notice.id) {
+            UIAccessibility.post(notification: .announcement, argument: "\(notice.title). \(notice.message)")
+            do { try await Task.sleep(for: .seconds(voiceOver || typeSize.isAccessibilitySize ? 10 : 5)) }
+            catch { return }
+            if self.notice?.id == notice.id { self.notice = nil }
+          }
       }
     }
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: notice?.id)
+    .onChange(of: isCurrent) { if !$0 { notice = nil } }
+    .onReceive(client.$vpnFailure) { message in
+      if let message { showNotice("VPN", message) }
+      else if notice?.title == "VPN" { notice = nil }
+    }
+    .onReceive(client.refreshProblems) { showNotice($0.0, $0.1) }
+    .onReceive(measurements.problems) { showNotice($0.0, $0.1) }
+    .onChange(of: measurements.request?.token) { if $0 != nil { notice = nil } }
     .hyScreen()
     .navigationTitle("HyRoute")
     .navigationBarTitleDisplayMode(.inline)
@@ -66,7 +94,7 @@ struct Dashboard: View {
             .accessibilityIdentifier("traffic-journal")
           Button { destination = .recovery } label: { Label("Защита VPN", systemImage: "shield") }
         } label: {
-          Image(systemName: "ellipsis.circle").accessibilityLabel("Журналы и настройки VPN")
+          Image(systemName: "gearshape").accessibilityLabel("Журналы и настройки VPN")
         }
         .accessibilityIdentifier("dashboard-settings")
       }
@@ -106,64 +134,164 @@ struct Dashboard: View {
     client.vpnBusy || [.connecting, .disconnecting, .reasserting].contains(client.vpnStatus)
   }
 
-  private var connectionSummary: some View {
-    let active = client.vpnStatus.isActiveTunnel
-    let signal = active ? HyStyle.connectionActive : HyStyle.connectionDetail
-    return VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 8) {
-        if pending { ProgressView().tint(signal).accessibilityHidden(true) }
-        else { Circle().fill(signal).frame(width: 8, height: 8).accessibilityHidden(true) }
-        Text(status).font(.subheadline.weight(.semibold))
-          .foregroundStyle(signal)
-          .fixedSize(horizontal: false, vertical: true)
-          .accessibilityIdentifier("dashboard-vpn-status")
+  private func showNotice(_ title: String, _ message: String) {
+    guard isCurrent else { return }
+    notice = Notice(title: title, message: message)
+  }
+
+  private func banner(_ notice: Notice) -> some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: "exclamationmark.circle.fill")
+        .foregroundStyle(HyStyle.failure).accessibilityHidden(true).padding(.top, 12)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(notice.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+        Text(notice.message).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("dashboard-error")
       }
-      if let profile = client.state.selected {
-        let via = client.state.settings.routing.viaProfiles[profile.id].map { client.state.profileTitle($0) }
-        Button { choosingProfile = true } label: {
-          HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-              Text(profile.displayTitle).font(.title3.weight(.semibold))
-                .tracking(-0.4)
-                .foregroundStyle(HyStyle.onConnection)
-                .fixedSize(horizontal: false, vertical: true)
-              if let via {
-                Text("Через \(via)")
-                  .font(.subheadline).foregroundStyle(HyStyle.connectionDetail)
-                  .fixedSize(horizontal: false, vertical: true)
-              } else {
-                Text(profile.transport).font(.subheadline).foregroundStyle(HyStyle.connectionDetail)
-              }
-            }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.up.chevron.down").font(.subheadline.weight(.semibold))
-              .foregroundStyle(HyStyle.connectionDetail).accessibilityHidden(true)
-          }
-          .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(HyPress())
-        .accessibilityLabel("Основной профиль")
-        .accessibilityValue(via.map { "\(profile.displayTitle), через \($0)" } ?? profile.displayTitle)
-        .accessibilityIdentifier("profilePicker")
+      .padding(.vertical, 10)
+      .foregroundStyle(HyStyle.ink)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      Button { self.notice = nil } label: {
+        Image(systemName: "xmark").font(.subheadline.weight(.medium))
+          .foregroundStyle(HyStyle.muted).frame(width: 44, height: 44).contentShape(Rectangle())
       }
-      if client.state.selected == nil && !active {
-        Text("Добавьте сервер для подключения").font(.title2.weight(.semibold))
-          .foregroundStyle(HyStyle.onConnection)
-          .fixedSize(horizontal: false, vertical: true)
-        Button { importing = true } label: {
-          Label("Добавить подписку", systemImage: "plus")
-            .font(.body.weight(.semibold)).foregroundStyle(HyStyle.onConnection)
-            .frame(minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HyPress())
-        .accessibilityIdentifier("dashboard-add-first-subscription")
-      }
+      .accessibilityLabel("Закрыть сообщение")
+      .accessibilityIdentifier("dashboard-dismiss-error")
     }
-    .padding(16)
+    .padding(.leading, 14)
+    .frame(maxWidth: 640)
+    .background(HyStyle.surface, in: RoundedRectangle(cornerRadius: 16))
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(HyStyle.stroke))
+    .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+    .padding(.horizontal, 14).padding(.top, 6)
+  }
+
+  private func powerControl(compact: Bool) -> some View {
+    let active = client.vpnStatus.isActiveTunnel
+    let color = active ? Color(red: 0.20, green: 0.38, blue: 0.83) : HyStyle.inset
+    let diameter: CGFloat = compact ? 58 : 148
+    let layout = compact ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 6))
+    return ZStack {
+      layout {
+        if compact { Color.clear.frame(width: diameter, height: diameter) }
+        else { Color.clear.frame(width: 1, height: 36) }
+        VStack(spacing: 2) {
+          Text(status).font(.subheadline.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .accessibilityIdentifier("dashboard-vpn-status")
+          if let start = client.connectedSince {
+            Text(start, style: .timer).font(.subheadline.monospacedDigit())
+              .multilineTextAlignment(.center).accessibilityIdentifier("dashboard-duration")
+          }
+        }
+        .foregroundStyle(active && !compact ? Color.white : HyStyle.ink)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .frame(maxWidth: compact ? .infinity : diameter - 12)
+      }
+      .frame(width: compact ? nil : diameter, height: compact ? nil : diameter)
+      .allowsHitTesting(false)
+      .background(alignment: compact ? .leading : .center) {
+        Button { Task { await client.toggleVPN() } } label: {
+          ZStack {
+            Circle().fill(color.gradient)
+              .overlay(Circle().strokeBorder(HyStyle.accent.opacity(0.24), lineWidth: 1))
+            Group {
+              if pending { ProgressView().tint(active ? .white : HyStyle.accent) }
+              else { Image(systemName: "power").font(.system(size: compact ? 25 : 31, weight: .medium)) }
+            }
+            .foregroundStyle(active ? .white : HyStyle.accent)
+            .offset(y: compact ? 0 : -22)
+          }
+          .frame(width: diameter, height: diameter)
+          .background(Circle().fill(color.opacity(0.18)).padding(compact ? -4 : -10))
+          .overlay(Circle().stroke(HyStyle.accent.opacity(0.16)).padding(compact ? -5 : -18))
+          .contentShape(Circle())
+        }
+        .buttonStyle(HyPress())
+        .disabled(client.vpnBusy || client.vpnStatus == .disconnecting || client.restartingVPN)
+        .accessibilityLabel(active ? "Отключить VPN" : "Подключить VPN")
+        .accessibilityIdentifier("dashboard-vpn-button")
+      }
+      .padding(compact ? 5 : 18)
+    }
+  }
+
+  private func profilePicker(_ profile: VPNProfile) -> some View {
+    let via = client.state.settings.routing.viaProfiles[profile.id].map { client.state.profileTitle($0) }
+    return Button { choosingProfile = true } label: {
+      VStack(spacing: 3) {
+        HStack(spacing: 7) {
+          Text(profile.displayTitle).font(.headline).foregroundStyle(HyStyle.ink)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+          Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold))
+            .foregroundStyle(HyStyle.accent).accessibilityHidden(true)
+        }
+        Text(via.map { "Через \($0)" } ?? profile.transport)
+          .font(.subheadline).foregroundStyle(HyStyle.muted)
+          .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+      }
+      .multilineTextAlignment(.center)
+      .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+    }
+    .buttonStyle(HyPress())
+    .accessibilityLabel("Основной профиль")
+    .accessibilityValue(via.map { "\(profile.displayTitle), через \($0)" } ?? profile.displayTitle)
+    .accessibilityIdentifier("profilePicker")
+    .padding(.vertical, 4)
+  }
+
+  private var emptyState: some View {
+    VStack(spacing: 12) {
+      Image(systemName: "power").font(.largeTitle).foregroundStyle(HyStyle.muted)
+      Text(status).font(.headline).accessibilityIdentifier("dashboard-vpn-status")
+      Text("Добавьте сервер для подключения").foregroundStyle(HyStyle.muted)
+      Button { importing = true } label: { Label("Добавить подписку", systemImage: "plus") }
+        .buttonStyle(HyButton()).accessibilityIdentifier("dashboard-add-first-subscription")
+    }
+    .multilineTextAlignment(.center).padding(.vertical, 32)
+  }
+
+  private func expansion(_ item: Subscription, selected: String?) -> Binding<Bool> {
+    Binding(get: { expansions[item.id] ?? item.servers.contains { $0.id == selected } },
+            set: { expansions[item.id] = $0 })
+  }
+
+  private func listActions(_ items: [Subscription], selected: VPNProfile?) -> some View {
+    let anyOpen = items.contains { expansion($0, selected: selected?.id).wrappedValue }
+    let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                                             : AnyLayout(HStackLayout(spacing: 8))
+    return layout {
+      if let selected, let item = items.first(where: { $0.servers.contains { $0.id == selected.id } }) {
+        let testing = measurements.request?.target == selected.id
+        let delay = measurements.results[selected.id]?.compactMap(\.ms).min()
+        Button {
+          if testing { measurements.cancel() }
+          else {
+            expansions[item.id] = true
+            measurements.start(item, profile: selected)
+          }
+        } label: {
+          Text(testing ? "Остановить замер" : delay.map { "Проверить · \($0) мс" } ?? "Проверить соединение")
+            .monospacedDigit()
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .disabled(!testing && (client.busy || measurements.request != nil || pending))
+        .accessibilityLabel(testing ? "Остановить замер" : "Проверить соединение")
+        .accessibilityValue(delay.map { "\($0) мс" } ?? "")
+        .accessibilityIdentifier("dashboard-probe-current")
+      }
+      if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+      Button {
+        for item in items { expansions[item.id] = !anyOpen }
+      } label: {
+        Text(anyOpen ? "Свернуть все" : "Развернуть все")
+          .frame(minHeight: 44).contentShape(Rectangle())
+      }
+      .accessibilityIdentifier("dashboard-toggle-all")
+    }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(HyStyle.connection, in: RoundedRectangle(cornerRadius: 16))
+    .font(.footnote.weight(.medium)).buttonStyle(HyPress()).foregroundStyle(HyStyle.accent)
+    .padding(.horizontal, 6).padding(.top, 4)
   }
 }
 
@@ -172,16 +300,16 @@ private struct DashboardSubscription: View {
   @ObservedObject var measurements: SubscriptionMeasurements
   let item: Subscription
   let selectedID: String?
-  @State private var expansion: Bool?
+  @Binding var expanded: Bool
+  let report: (String, String) -> Void
   @State private var details: VPNProfile?
 
   var body: some View {
     let available = item.servers.filter { $0.missing != true }
-    let expanded = expansion ?? available.contains { $0.id == selectedID }
     let measuring = measurements.request?.subscriptionID == item.id
     return LazyVStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 4) {
-        Button { expansion = !expanded } label: {
+        Button { expanded.toggle() } label: {
           HStack(spacing: 9) {
             Image(systemName: expanded ? "chevron.down" : "chevron.right")
               .font(.subheadline.weight(.medium)).foregroundStyle(HyStyle.accent)
@@ -193,7 +321,7 @@ private struct DashboardSubscription: View {
             }
             Spacer(minLength: 0)
           }
-          .padding(.leading, 20)
+          .padding(.leading, 12)
           .frame(minHeight: 46).contentShape(Rectangle())
         }
         .buttonStyle(HyPress())
@@ -215,7 +343,7 @@ private struct DashboardSubscription: View {
         Button {
           if measuring { measurements.cancel() }
           else {
-            expansion = true
+            expanded = true
             measurements.start(item)
           }
         } label: {
@@ -229,20 +357,10 @@ private struct DashboardSubscription: View {
         .accessibilityIdentifier("dashboard-probe-\(item.id)")
       }
       .padding(.vertical, 5)
-      if let message = client.refreshError(item) {
-        Text(message)
-          .font(.footnote).foregroundStyle(HyStyle.failure)
-          .fixedSize(horizontal: false, vertical: true)
-          .padding(.horizontal, 14).padding(.bottom, 8)
-      }
       if expanded {
         Divider().overlay(HyStyle.stroke).padding(.leading, 55).padding(.trailing, 15)
         if measuring {
           ProgressView().tint(HyStyle.accent).accessibilityLabel("Идёт замер задержки")
-            .padding(.horizontal, 15).padding(.vertical, 8)
-        }
-        if measurements.failedSubscription == item.id {
-          Text(measurements.failureMessage).font(.subheadline).foregroundStyle(HyStyle.failure)
             .padding(.horizontal, 15).padding(.vertical, 8)
         }
         if item.usedBytes != nil || item.limitBytes != nil || (item.expiresAt ?? 0) > 0 {
@@ -271,7 +389,7 @@ private struct DashboardSubscription: View {
         .padding(.horizontal, 15)
       }
     }
-    .background(HyStyle.surface, in: RoundedRectangle(cornerRadius: 20))
+    .background(HyStyle.surface, in: RoundedRectangle(cornerRadius: 16))
     .sheet(item: $details) { profile in
       NavigationStack {
         List {
@@ -330,12 +448,21 @@ private struct DashboardSubscription: View {
     let rows = measurements.results[profile.id] ?? []
     let delay = profile.balance == true && !rows.isEmpty ? ProbeSnapshot.groupLabel(rows) : rows.first?.label
     let best = rows.compactMap(\.ms).min()
+    let running = rows.contains { ["pending", "running"].contains($0.status) }
     let selected = selectedID == profile.id
     return HStack(spacing: 0) {
-      Button { Task { _ = await client.select(profile.id) } } label: {
+      Button {
+        Task {
+          if !(await client.select(profile.id, reportError: false)) {
+            report("Основной профиль", "Не удалось выбрать сервер. Проверьте настройки цепочки.")
+          }
+        }
+      } label: {
         HStack(spacing: 6) {
-          ProfileRow(profile: profile, selected: selected, status: best == nil ? delay : nil, compact: true)
-          if let best {
+          ProfileRow(profile: profile, selected: selected, compact: true)
+          if running {
+            ProgressView().accessibilityHidden(true)
+          } else if let best {
             Text("\(best) мс").font(.caption.monospacedDigit()).foregroundStyle(HyStyle.success)
               .fixedSize().accessibilityHidden(true)
           }
@@ -348,7 +475,10 @@ private struct DashboardSubscription: View {
       .accessibilityIdentifier("dashboard-profile-\(profile.id)")
       .accessibilityValue(delay ?? "")
       Button { details = profile } label: {
-        Image(systemName: "info.circle").foregroundStyle(HyStyle.accent)
+        let failed = best == nil && !running && delay != nil
+        Image(systemName: failed ? "exclamationmark.circle" : "chevron.right")
+          .font(failed ? .body : .footnote.weight(.medium))
+          .foregroundStyle(failed ? HyStyle.failure : HyStyle.muted)
           .frame(width: 44, height: 44).contentShape(Rectangle())
       }
       .buttonStyle(HyPress())
