@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -12,12 +13,13 @@ import (
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
 )
 
-// Make the randomly selected first port either a black hole or the only
-// working port. Both ports still accept local sends. No traffic leaves localhost.
-func testGeckoPortRecovery(t *testing.T, server netip.AddrPort, profile hysteria.Profile, endpoint string, silentInitial bool) {
+// Both ports accept local sends. The first is chosen at random. The relay
+// controls which replies can reach the client without leaving localhost.
+func testGeckoPortRecovery(t *testing.T, server netip.AddrPort, profile hysteria.Profile, endpoint string, scenario string, entry *hysteria.Profile) {
 	t.Helper()
 	var firstPort, clientPort, dropped atomic.Uint32
-	var changedSocket atomic.Bool
+	var changedSocket, secondUsed, disableFirst atomic.Bool
+	disableFirst.Store(scenario == "SilentInitial")
 	relay := func() uint16 {
 		sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -44,7 +46,11 @@ func testGeckoPortRecovery(t *testing.T, server netip.AddrPort, profile hysteria
 					changedSocket.Store(true)
 				}
 				firstPort.CompareAndSwap(0, uint32(port))
-				if (uint32(port) == firstPort.Load()) == silentInitial {
+				first := uint32(port) == firstPort.Load()
+				if !first {
+					secondUsed.Store(true)
+				}
+				if (first && disableFirst.Load()) || (!first && scenario == "SilentNext") {
 					dropped.Add(1)
 					continue
 				}
@@ -58,6 +64,13 @@ func testGeckoPortRecovery(t *testing.T, server netip.AddrPort, profile hysteria
 	profile.Obfs = hysteria.Obfs{Type: "gecko", Password: "test-mask"}
 	profile.Hop.Interval = "5s"
 	state := clientState{Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: []hysteria.Profile{profile}}}}, Settings: clientSettings{Selected: profile.ID}}
+	if entry != nil {
+		// Only the REALITY server rewrites this address to the relay's
+		// actual IP. A direct dial can never satisfy this test.
+		state.Subscriptions[0].Snapshot.Servers[0].Host = "127.0.0.2"
+		state.Subscriptions[0].Snapshot.Servers = append(state.Subscriptions[0].Snapshot.Servers, *entry)
+		state.Settings.Routing = json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"hy2":"reality"}}`)
+	}
 	plan, err := NewVPNPlan(encodeNetworkTestState(t, state), false)
 	if err != nil {
 		t.Fatal(err)
@@ -81,12 +94,13 @@ func testGeckoPortRecovery(t *testing.T, server netip.AddrPort, profile hysteria
 		t.Logf("HTTP 200 after %s, dropped %d", time.Since(start), dropped.Load())
 	}
 	check(4500 * time.Millisecond)
-	if !silentInitial {
+	if scenario != "SilentInitial" {
 		// Send on the second port after the first scheduled hop.
+		disableFirst.Store(scenario == "Switch")
 		time.Sleep(5200 * time.Millisecond)
 		check(4500 * time.Millisecond)
 	}
-	if dropped.Load() == 0 || changedSocket.Load() {
-		t.Fatalf("dropped %d, changed socket %v", dropped.Load(), changedSocket.Load())
+	if !secondUsed.Load() || (scenario != "Switch" && dropped.Load() == 0) || (entry == nil && changedSocket.Load()) {
+		t.Fatalf("second port used %v, dropped %d, changed socket %v", secondUsed.Load(), dropped.Load(), changedSocket.Load())
 	}
 }

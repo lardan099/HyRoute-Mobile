@@ -285,9 +285,13 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 	t.Run("GeckoPortRecovery", func(t *testing.T) {
 		port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`)
 		server := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
-		for _, initial := range []bool{false, true} {
-			t.Run(fmt.Sprintf("silentInitial=%v", initial), func(t *testing.T) {
-				testGeckoPortRecovery(t, server, exit, endpoint.URL, initial)
+		for _, scenario := range []string{"SilentNext", "SilentInitial", "Switch"} {
+			t.Run(scenario, func(t *testing.T) {
+				testGeckoPortRecovery(t, server, exit, endpoint.URL, scenario, nil)
+			})
+			t.Run("Reality/"+scenario, func(t *testing.T) {
+				entry := startRealityEntry(t, tlsFixture.Listener.Addr().String(), 0, vless.FlowVision)
+				testGeckoPortRecovery(t, server, exit, endpoint.URL, scenario, &entry)
 			})
 		}
 	})

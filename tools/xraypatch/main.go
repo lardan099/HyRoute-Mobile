@@ -109,7 +109,7 @@ func prepareModule(outputDir string) (string, error) {
 	return moduleDir, nil
 }
 
-// For intervalRemote, keep the same socket across port changes. A successful
+// For intervalRemote, keep the same direct socket across port changes. A successful
 // UDP send is not proof that the peer responded.
 func patchRemoteHop(path string) error {
 	source, err := os.ReadFile(path)
@@ -120,6 +120,7 @@ func patchRemoteHop(path string) error {
 		return fmt.Errorf("unexpected Xray udphop checksum %s", got)
 	}
 	for _, change := range [][2]string{
+		{"\t\"sync\"\n", "\t\"sync\"\n\t\"sync/atomic\"\n"},
 		{"\tremotePorts []uint32", `	remotePorts []uint32
 	pendingPort int
 	replyPort int
@@ -127,11 +128,24 @@ func patchRemoteHop(path string) error {
 	triedAlternate bool
 	quietPort int
 	quietUntil time.Time`},
+		{"\tclient := &udpHopConn{", `	// Xray's dialerProxy exposes a fixed UDP stream as 0.0.0.0:0.
+	// Its WriteTo ignores the peer argument. Preserve the actual destination
+	// chosen above so a new port can get its own stream via the same proxy.
+	if c.Remote && !c.Local && len(remoteIPs) == 0 && len(remotePorts) > 1 &&
+		addr.Port == 0 && addr.IP.IsUnspecified() && dest.Address.Family().IsIP() {
+		addr = &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)}
+		cur = &proxyPortConn{PacketConn: cur, peer: addr}
+	}
+	client := &udpHopConn{`},
 		{"\toldIP := c.addr.IP", `	if c.remote && !c.local && len(c.remoteIPs) == 0 && len(c.remotePorts) != 0 {
 		c.pendingPort = c.anotherPort(time.Now())
 		return
 	}
 	oldIP := c.addr.IP`},
+		{"\t\t\tvar netErr net.Error", `			if stream, ok := conn.(*proxyPortConn); ok && stream.retired.Load() {
+				return
+			}
+			var netErr net.Error`},
 		{"\t\treturn n, packet.addr, packet.err", `		if n > 0 && packet.err == nil && c.remote && !c.local && len(c.remoteIPs) == 0 {
 			// A UDP source is only a liveness hint. Never learn a destination
 			// from a packet or treat it as QUIC authentication.
@@ -145,7 +159,60 @@ func patchRemoteHop(path string) error {
 			}
 		}
 		return n, packet.addr, packet.err`},
-		{"func (c *udpHopConn) WriteTo(", `// Caller holds mu. Consider only ports in the configured pool.
+		{"func (c *udpHopConn) WriteTo(", `type proxyPortConn struct {
+	net.PacketConn
+	peer *net.UDPAddr
+	retired atomic.Bool
+}
+
+func (s *proxyPortConn) Close() error {
+	s.retired.Store(true)
+	return s.PacketConn.Close()
+}
+
+func (s *proxyPortConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, _, err := s.PacketConn.ReadFrom(p)
+	return n, s.peer, err
+}
+
+// Keep the previous stream for delayed replies and rollback. Never open
+// a direct socket, and never retry a partially written datagram.
+func (c *udpHopConn) writePort(p []byte, next *net.UDPAddr) (int, error) {
+	if _, fixed := c.cur.(*proxyPortConn); !fixed {
+		return c.cur.WriteTo(p, next)
+	}
+	candidate, _ := c.pre.(*proxyPortConn)
+	reuse := candidate != nil && candidate.peer.Port == next.Port && c.replyPort == next.Port
+	if !reuse {
+		conn, err := c.dialer.DialUDP(net.UDPDestination(net.IPAddress(next.IP), net.Port(next.Port)))
+		if err != nil {
+			return 0, err
+		}
+		candidate = &proxyPortConn{PacketConn: conn.(*net.PacketConnWrapper).PacketConn, peer: next}
+		candidate.SetDeadline(c.deadline)
+		candidate.SetReadDeadline(c.readDeadline)
+		candidate.SetWriteDeadline(c.writeDeadline)
+	}
+	n, err := candidate.WriteTo(p, next)
+	if err != nil || n != len(p) {
+		if reuse {
+			c.pre = nil
+		}
+		_ = candidate.Close()
+		return n, err
+	}
+	if !reuse {
+		if c.pre != nil {
+			_ = c.pre.Close()
+		}
+		c.wg.Add(1)
+		go c.recv(candidate)
+	}
+	c.pre, c.cur = c.cur, candidate
+	return n, nil
+}
+
+// Caller holds mu. Consider only ports in the configured pool.
 func (c *udpHopConn) anotherPort(now time.Time) int {
 	start := mrand.Intn(len(c.remotePorts))
 	for i := range c.remotePorts {
@@ -162,6 +229,9 @@ func (c *udpHopConn) WriteTo(`},
 	defer c.mu.RUnlock()
 	_, err = c.cur.WriteTo(p, c.addr)`, `	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed() {
+		return 0, io.ErrClosedPipe
+	}
 	if c.remote && !c.local && len(c.remoteIPs) == 0 && len(c.remotePorts) > 1 && c.replyPort != c.addr.Port {
 		now := time.Now()
 		switch {
@@ -183,7 +253,7 @@ func (c *udpHopConn) WriteTo(`},
 		if port != c.addr.Port {
 			next := *c.addr
 			next.Port = port
-			n, err = c.cur.WriteTo(p, &next)
+			n, err = c.writePort(p, &next)
 			if err == nil && n == len(p) {
 				c.addr = &next
 				c.trialStarted = time.Now()
