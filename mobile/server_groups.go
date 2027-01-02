@@ -118,8 +118,8 @@ func ChangeServerGroup(raw, id, definition string) (string, error) {
 		if group.Name == "" || utf8.RuneCountInString(group.Name) > 80 {
 			return "", errors.New("введите название группы до 80 символов")
 		}
-		if len(group.Primary) < 1 || len(group.Primary) > 16 {
-			return "", errors.New("выберите от 1 до 16 основных серверов")
+		if len(group.Primary) == 0 {
+			return "", errors.New("выберите хотя бы один основной сервер")
 		}
 		if !group.validTolerance() {
 			return "", errors.New("порог переключения должен быть от 10 до 1000 мс")

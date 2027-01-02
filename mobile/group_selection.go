@@ -18,6 +18,7 @@ const (
 	groupSwitchToleranceMS   = 50
 	groupProbeInterval       = 30 * time.Second
 	groupProbeTimeout        = 3 * time.Second
+	maxConcurrentGroupProbes = 16
 )
 
 type serverGroupRoute struct {
@@ -55,7 +56,7 @@ func (r *vpnFlowRouter) startGroupChecks(instance *core.Instance) {
 	if len(r.groupChecks) == 0 {
 		return
 	}
-	slots := make(chan struct{}, 16)
+	slots := make(chan struct{}, maxConcurrentGroupProbes)
 	for _, group := range r.groupChecks {
 		if group.needsProbes() {
 			go group.monitor(instance, r.configuration.groupProbeURL, slots)
@@ -84,13 +85,15 @@ func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots
 	for c.ctx.Err() == nil {
 		var probes sync.WaitGroup
 		for index, tag := range c.primary {
+			// Queue work before spawning a goroutine, even for large groups.
+			select {
+			case slots <- struct{}{}:
+			case <-c.ctx.Done():
+				probes.Wait()
+				return
+			}
 			probes.Go(func() {
-				select {
-				case slots <- struct{}{}:
-					defer func() { <-slots }()
-				case <-c.ctx.Done():
-					return
-				}
+				defer func() { <-slots }()
 				ctx, cancel := context.WithTimeout(c.ctx, groupProbeTimeout)
 				defer cancel()
 				started := time.Now()
@@ -145,13 +148,17 @@ func (c *serverGroupSelector) awaitResults() {
 func (c *serverGroupSelector) pickMeasured(statuses []*observatory.OutboundStatus) string {
 	var best, active *observatory.OutboundStatus
 	bestOrder := len(c.primary)
-	for _, status := range statuses {
-		if status == nil {
+	for order, status := range statuses {
+		if status == nil || !status.Alive {
 			continue
 		}
-		order := slices.Index(c.primary, status.OutboundTag)
-		if !status.Alive || order < 0 {
-			continue
+		// monitor stores results in primary order. Avoid scanning the
+		// entire group for each result on every new flow.
+		if order >= len(c.primary) || c.primary[order] != status.OutboundTag {
+			order = slices.Index(c.primary, status.OutboundTag)
+			if order < 0 {
+				continue
+			}
 		}
 		if status.OutboundTag == c.current {
 			active = status

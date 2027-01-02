@@ -2,10 +2,13 @@ package mobile
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +20,78 @@ import (
 	"github.com/xtls/xray-core/core"
 )
 
+func TestLargeServerGroup(t *testing.T) {
+	var servers []hysteria.Profile
+	var ids []string
+	for i := range 258 {
+		id := fmt.Sprintf("server-%d", i)
+		ids = append(ids, id)
+		servers = append(servers, hysteria.Profile{ID: id, Host: "127.0.0.1", Ports: fmt.Sprint(10000 + i), Auth: "fixture"})
+	}
+	raw := encodeNetworkTestState(t, clientState{Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: servers}}}})
+	for _, invalid := range []string{
+		`{"name":"Empty","primary":[],"reserve":"server-0"}`,
+		`{"name":"Duplicate","primary":["server-0","server-0"]}`,
+		`{"name":"Unknown","primary":["missing"]}`,
+	} {
+		if _, err := ChangeServerGroup(raw, "", invalid); err == nil {
+			t.Fatalf("accepted %s", invalid)
+		}
+	}
+	var state clientState
+	var id string
+	for _, size := range []int{17, 257} {
+		group := serverGroup{Name: "Large", Primary: ids[:size], Reserve: ids[size]}
+		def, err := json.Marshal(group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err = ChangeServerGroup(raw, id, string(def))
+		if err != nil {
+			t.Fatalf("saving %d servers: %v", size, err)
+		}
+		state, err = decodeClientState(raw)
+		if err != nil || len(state.ServerGroups) != 1 {
+			t.Fatalf("loading group: %v", err)
+		}
+		saved := state.ServerGroups[0]
+		if !slices.Equal(saved.Primary, group.Primary) || saved.Reserve != group.Reserve {
+			t.Fatal("group members changed on save")
+		}
+		id = saved.ID
+	}
+	state.Settings.Selected = id
+	for _, android := range []bool{false, true} {
+		plan, err := NewVPNPlan(encodeNetworkTestState(t, state), android)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := plan.configuration(t.Context(), false, vpnResolveForTest)
+		if err != nil || len(cfg.groups) != 1 {
+			t.Fatalf("planning large group: %v", err)
+		}
+		for _, route := range cfg.groups {
+			if len(route.primary) != 257 || !strings.HasSuffix(route.fallback, "-reserve") {
+				t.Fatal("incomplete group route")
+			}
+			selector := serverGroupSelector{serverGroupRoute: route}
+			report := make([]*observatory.OutboundStatus, len(route.primary))
+			for i, tag := range route.primary {
+				report[i] = &observatory.OutboundStatus{OutboundTag: tag, Alive: true, Delay: int64(len(report) - i)}
+			}
+			if got := selector.pickMeasured(report); got != route.primary[256] {
+				t.Fatalf("fastest member at end of group was ignored: %s", got)
+			}
+		}
+	}
+}
+
 func TestMainServerGroupChoosesOnFirstFlow(t *testing.T) {
+	var queued []string
+	for i := range maxConcurrentGroupProbes {
+		queued = append(queued, fmt.Sprintf("badStatus-%d", i))
+	}
+	queued = append(queued, "fast")
 	for _, platform := range []string{"iOS", "Android"} {
 		t.Run(platform, func(t *testing.T) {
 			testCases := []struct {
@@ -30,6 +104,7 @@ func TestMainServerGroupChoosesOnFirstFlow(t *testing.T) {
 				{"ReserveAfterFailure", serverGroup{Primary: []string{"failed"}, Reserve: "reserve"}, "reserve"},
 				{"UnresponsivePrimary", serverGroup{Primary: []string{"unresponsive", "fast"}, Reserve: "reserve"}, "fast"},
 				{"BadHTTPStatus", serverGroup{Primary: []string{"badStatus", "slow"}}, "slow"},
+				{"OnlyHealthyServerInNextBatch", serverGroup{Primary: queued, Reserve: "reserve"}, "fast"},
 			}
 			for _, tc := range testCases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -46,31 +121,29 @@ func testMainServerGroupSelection(t *testing.T, android bool, group serverGroup,
 	addresses := make(map[string]string)
 	releaseProbe := make(chan struct{})
 	defer close(releaseProbe)
-	for _, member := range []struct {
-		id    string
-		delay time.Duration
-	}{{"slow", 180 * time.Millisecond}, {"fast", 80 * time.Millisecond}, {"reserve", 0}, {"failed", 0}, {"unresponsive", 0}, {"badStatus", 0}} {
+	delays := map[string]time.Duration{"slow": 180 * time.Millisecond, "fast": 80 * time.Millisecond}
+	for _, id := range group.memberIDs() {
 		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/probe" {
-				if member.id == "failed" {
+				if id == "failed" {
 					panic(http.ErrAbortHandler)
 				}
-				if member.id == "unresponsive" {
+				if id == "unresponsive" {
 					<-releaseProbe
 				}
-				if member.id == "badStatus" {
+				if strings.HasPrefix(id, "badStatus") {
 					w.WriteHeader(http.StatusBadGateway)
 					return
 				}
-				time.Sleep(member.delay)
+				time.Sleep(delays[id])
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			_, _ = io.WriteString(w, member.id)
+			_, _ = io.WriteString(w, id)
 		}))
 		t.Cleanup(endpoint.Close)
-		addresses[member.id] = strings.TrimPrefix(endpoint.URL, "http://")
-		servers = append(servers, hysteria.Profile{ID: member.id, Name: member.id, Host: "127.0.0.1", Ports: "443", Auth: "fixture"})
+		addresses[id] = strings.TrimPrefix(endpoint.URL, "http://")
+		servers = append(servers, hysteria.Profile{ID: id, Name: id, Host: "127.0.0.1", Ports: "443", Auth: "fixture"})
 	}
 	group.ID, group.Name = "group", "Group"
 	state := clientState{
