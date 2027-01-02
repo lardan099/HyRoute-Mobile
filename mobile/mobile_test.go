@@ -442,7 +442,7 @@ func TestRejectLinksInRoutingOnlyConfig(t *testing.T) {
 
 func TestLocalRouting(t *testing.T) {
 	router, err := NewRouter(`{"defaultAction":"tunnel","rules":[
-		{"id":"direct","name":"Local","domains":[".example.org"],"action":"direct"},
+		{"id":"direct","name":"Local","domains":[".example.org",".2ip.io",".2ip.ru"],"action":"direct"},
 		{"id":"block","name":"UDP","domains":["192.0.2.0/24"],"protocol":"udp","ports":"443","action":"block"},
 		{"id":"other","name":"Other server","domains":[".example.net"],"action":"tunnel","profile":"de"}
 	]}`, "nl")
@@ -455,6 +455,10 @@ func TestLocalRouting(t *testing.T) {
 		serverID, ruleID              string
 	}{
 		{"192.0.2.1:443", "udp", "WWW.Example.ORG.", rules.Direct, "", "direct"},
+		{"192.0.2.1:443", "tcp", "2ip.io", rules.Direct, "", "direct"},
+		{"192.0.2.1:443", "udp", "www.2ip.io", rules.Direct, "", "direct"},
+		{"[2001:db8::1]:443", "tcp", "2ip.ru", rules.Direct, "", "direct"},
+		{"192.0.2.1:443", "tcp", "not2ip.io", rules.Tunnel, "nl", ""},
 		{"[::ffff:192.0.2.1]:443", "udp", "", rules.Block, "", "block"},
 		{"192.0.2.1:443", "tcp", "", rules.Tunnel, "nl", ""},
 		{"[2001:db8::1]:443", "tcp", "example.net", rules.Tunnel, "de", "other"},

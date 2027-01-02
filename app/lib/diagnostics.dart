@@ -37,6 +37,7 @@ String probeRowLabel(Map<String, dynamic> row) => switch (row['status']) {
   'pending' => 'В очереди',
   'timeout' => 'Тайм-аут',
   'quic_timeout' => 'QUIC не ответил',
+  'chain_inactive' => 'Цепочка не активна. Примените настройки VPN',
   'unreachable' => 'Сеть недоступна',
   'denied' => 'Доступ к сети запрещён',
   'mtu' => 'Пакет больше MTU',

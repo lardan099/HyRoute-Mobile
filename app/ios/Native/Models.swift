@@ -127,7 +127,12 @@ struct VPNProfile: Decodable, Identifiable {
 
   var displayTitle: String {
     let parts = title.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-    let distinct = parts.filter { $0.compare(transport, options: .caseInsensitive) != .orderedSame }
+    let distinct = parts.filter { part in
+      if part.compare(transport, options: .caseInsensitive) == .orderedSame { return false }
+      guard let host, !host.isEmpty else { return true }
+      let value = part.lowercased()
+      return value != host.lowercased() && !value.hasPrefix(host.lowercased() + ":")
+    }
     return distinct.isEmpty ? title : distinct.joined(separator: " · ")
   }
 

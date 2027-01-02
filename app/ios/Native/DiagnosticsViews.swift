@@ -34,6 +34,7 @@ struct ProbeSnapshot: Decodable {
       case "running": return "Проверка…"
       case "timeout": return "Тайм-аут"
       case "quic_timeout": return "QUIC не ответил"
+      case "chain_inactive": return "Цепочка не активна. Примените настройки VPN"
       case "unreachable": return "Сеть недоступна"
       case "denied": return "Доступ к сети запрещён"
       case "mtu": return "Пакет больше MTU"
@@ -68,7 +69,6 @@ final class SubscriptionMeasurements: ObservableObject {
     let scope: String
     let target: String
     let previousResults: [String: [ProbeSnapshot.Row]]
-    let hadTargetResults: Bool
   }
 
   @Published private(set) var request: Request?
@@ -84,8 +84,7 @@ final class SubscriptionMeasurements: ObservableObject {
     results = results.filter { !targets.contains($0.key) }
     let scope = profile == nil ? "subscription" : (diagnostic ? "diagnostic" : "profile")
     request = Request(subscriptionID: subscription.id, scope: scope,
-                      target: profile?.id ?? subscription.id, previousResults: previous,
-                      hadTargetResults: !targets.isDisjoint(with: previous.keys))
+                      target: profile?.id ?? subscription.id, previousResults: previous)
   }
 
   func cancel() {
@@ -123,14 +122,11 @@ final class SubscriptionMeasurements: ObservableObject {
       await handle.cancel()
     } catch {
       if !Task.isCancelled && request?.token == task.token {
-        cancel()
-        failureMessage = "Не удалось выполнить замер."
-        if client.vpnStatus == .connected {
-          failureMessage += " " + VPNStorage.providerHint
+        results = results.compactMapValues { rows in
+          let complete = rows.filter { !["running", "pending", "cancelled"].contains($0.status) }
+          return complete.isEmpty ? nil : complete
         }
-        if task.hadTargetResults {
-          failureMessage += " В списке могут быть предыдущие результаты."
-        }
+        failureMessage = "Замер прерван. Повторите проверку."
         failedSubscription = task.subscriptionID
       }
     }
@@ -196,8 +192,7 @@ final class ProbeHandle {
   }
 
   private func send(_ command: ProbeCommand, to session: NETunnelProviderSession) async throws -> Data {
-    let message = try JSONEncoder().encode(command)
-    return try await session.hyRouteMessage(message)
+    try await command.exchange { try await session.hyRouteMessage($0) }
   }
 }
 

@@ -162,7 +162,7 @@ func init() {
 		}
 		handler := outbound.(proxy.Outbound)
 		if group := target.tag + "-balancer"; state.network.groups[group].hysteriaExit {
-			handler = &chainOutbound{Outbound: handler, instance: core.MustFromContext(ctx), checks: state.chainChecks, group: group}
+			handler = &chainOutbound{Outbound: handler, network: state.network, instance: core.MustFromContext(ctx), checks: state.chainChecks, group: group}
 		}
 		return &trafficOutbound{Outbound: handler, network: state.network, tag: target.tag, label: target.label, checks: state.chainChecks}, nil
 	}))

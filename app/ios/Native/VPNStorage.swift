@@ -79,12 +79,3 @@ enum VPNStorage {
     return directory
   }
 }
-
-struct ProbeCommand: Codable {
-  enum Action: String, Codable { case start, status, cancel }
-  let action: Action
-  let token: UUID
-  var scope: String?
-  var id: String?
-  var state: String?
-}

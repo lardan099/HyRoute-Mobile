@@ -149,6 +149,9 @@ func (p *VPNPrepared) Start(fd int32, platformImpl VPNPlatform) (*VPNSession, er
 	if fd < 3 || (p.config.plan.android && platformImpl == nil) {
 		return nil, errors.New("нет системного интерфейса VPN")
 	}
+	cancelOfflineProbe()
+	offlineProbe.RLock()
+	defer offlineProbe.RUnlock()
 	vpnRuntime.Lock()
 	defer vpnRuntime.Unlock()
 	if vpnRuntime.session != nil {

@@ -53,8 +53,8 @@ struct TrafficJournalTransfer {
   let token: UUID
   private let snapshot: Data
 
-  init?(token: UUID, snapshot: Data) {
-    guard (1...Self.maximumSize).contains(snapshot.count) else { return nil }
+  init?(token: UUID, snapshot: Data, limit: Int = Self.maximumSize) {
+    guard (1...limit).contains(snapshot.count) else { return nil }
     self.token = token
     self.snapshot = snapshot
   }
@@ -78,7 +78,7 @@ struct TrafficJournalTransfer {
     return reply
   }
 
-  static func read(first: Data, next: (Int) async throws -> Data) async throws -> Data {
+  static func read(first: Data, maximumSize: Int = Self.maximumSize, next: (Int) async throws -> Data) async throws -> Data {
     if first.first == UInt8(ascii: "[") {
       // An already-running extension from the previous version can still send a raw array.
       guard first.count <= maximumSize else { throw InvalidResponse() }
@@ -97,5 +97,81 @@ struct TrafficJournalTransfer {
       guard page.count == pageSize + 1, result.count < maximumSize else { throw InvalidResponse() }
       page = try await next(result.count)
     }
+  }
+}
+
+// Probe snapshots include all servers and may exceed a single provider message.
+// Keep both directions in memory, even when no shared container is available.
+struct ProbeCommand: Codable {
+  enum Action: String, Codable { case start, status, cancel, upload, page }
+  let action: Action
+  let token: UUID
+  var scope: String?
+  var id: String?
+  var state: String?
+  var offset: Int?
+  var chunk: Data?
+  static let chunkSize = 2048
+  static let limit = 8 * 1024 * 1024
+
+  func exchange(send: (Data) async throws -> Data) async throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .withoutEscapingSlashes
+    var command = self
+    if let state, state.utf8.count > Self.chunkSize {
+      let data = Data(state.utf8)
+      guard data.count <= Self.limit else { throw TrafficJournalTransfer.InvalidResponse() }
+      for start in stride(from: 0, to: data.count, by: Self.chunkSize) {
+        try Task.checkCancellation()
+        let part = data.subdata(in: start..<min(start + Self.chunkSize, data.count))
+        let upload = Self(action: .upload, token: token, offset: start, chunk: part)
+        let ack = try await send(encoder.encode(upload))
+        guard ack == Data([1]) else { throw TrafficJournalTransfer.InvalidResponse() }
+      }
+      command.state = nil
+      command.offset = data.count
+    }
+    let first = try await send(encoder.encode(command))
+    if first.first == UInt8(ascii: "{") { return first }
+    return try await TrafficJournalTransfer.read(first: first, maximumSize: Self.limit) { index in
+      try await send(encoder.encode(Self(action: .page, token: token, offset: index)))
+    }
+  }
+}
+
+struct ProbeTransfer {
+  private var uploadToken: UUID?
+  private var bytes = Data()
+  private var response: TrafficJournalTransfer?
+
+  mutating func append(_ command: ProbeCommand) -> Data? {
+    guard let part = command.chunk, (1...ProbeCommand.chunkSize).contains(part.count) else { return nil }
+    if command.offset == 0 { uploadToken = command.token; bytes = Data() }
+    guard uploadToken == command.token, command.offset == bytes.count,
+          bytes.count + part.count <= ProbeCommand.limit else { return nil }
+    bytes.append(part)
+    return Data([1])
+  }
+
+  mutating func take(_ command: ProbeCommand) -> String? {
+    if let state = command.state { return state }
+    guard uploadToken == command.token, command.offset == bytes.count else { return nil }
+    defer { bytes = Data(); uploadToken = nil }
+    return String(data: bytes, encoding: .utf8)
+  }
+
+  mutating func cancel(_ token: UUID) {
+    if uploadToken == token { bytes = Data(); uploadToken = nil }
+    if response?.token == token { response = nil }
+  }
+
+  mutating func reply(_ command: ProbeCommand, snapshot: Data? = nil) -> Data? {
+    if let snapshot {
+      response = TrafficJournalTransfer(token: command.token, snapshot: snapshot, limit: ProbeCommand.limit)
+    }
+    guard response?.token == command.token else { return nil }
+    let page = response?.page(at: snapshot == nil ? (command.offset ?? -1) : 0)
+    if page?.first == 1 { response = nil }
+    return page
   }
 }

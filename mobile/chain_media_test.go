@@ -35,7 +35,8 @@ func (p mediaPackets) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 func (p mediaPackets) WriteTo(b []byte, _ net.Addr) (int, error) { return p.Write(b) }
 
-func testChainMedia(t *testing.T, raw string, stall func(), beforeHandshake, android bool) {
+func testChainMedia(t *testing.T, raw string, stall func(), mode string) {
+	android := mode == "MediaAndroid"
 	data := make([]byte, 2<<20)
 	rand.Read(data)
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -80,6 +81,9 @@ func testChainMedia(t *testing.T, raw string, stall func(), beforeHandshake, and
 	}
 	roots := origin.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	for _, protocol := range []string{"HTTPS", "HTTP3"} {
+		if mode == "MediaChapter" && protocol == "HTTP3" {
+			break
+		}
 		t.Run(protocol, func(t *testing.T) {
 			client := &http.Client{Timeout: 10 * time.Second}
 			if protocol == "HTTPS" {
@@ -103,12 +107,14 @@ func testChainMedia(t *testing.T, raw string, stall func(), beforeHandshake, and
 			// A TLS request warms up the shared tunnel first. Lose the VLESS
 			// leg either before the QUIC handshake or while seeking.
 			failureAt := 2
-			if beforeHandshake {
+			if mode == "MediaHandshake" {
 				failureAt = 0
 			}
 			for i, offset := range []int{0, 1 << 20, 12345} {
-				if protocol == "HTTP3" && i == failureAt {
+				loss := (protocol == "HTTP3" || mode == "MediaChapter") && i == failureAt
+				if loss {
 					stall()
+					client.Timeout = 2500 * time.Millisecond
 				}
 				const length = 512 << 10
 				req, err := http.NewRequestWithContext(t.Context(), "GET", origin.URL+"/part.mp3", nil)
@@ -145,5 +151,60 @@ func testChainMedia(t *testing.T, raw string, stall func(), beforeHandshake, and
 				}
 			}
 		})
+	}
+}
+
+func testChainMeasurement(t *testing.T, state clientState) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
+	defer origin.Close()
+	raw := encodeNetworkTestState(t, state)
+	check := func() {
+		batch, err := startProbe(raw, "profile", "hy2", "", origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer batch.Cancel()
+		for {
+			batch.mu.Lock()
+			result, done := batch.results[0], batch.done
+			batch.mu.Unlock()
+			if done {
+				if result.Status != "ok" {
+					t.Fatalf("probe bypassed VLESS: %+v", result)
+				}
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	check()
+	plan, err := NewVPNPlan(raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := plan.configuration(t.Context(), false, vpnResolveForTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.groupProbeURL = origin.URL
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	engine, err := cfg.start(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &VPNSession{instance: engine, ctx: ctx, cancel: cancel}
+	vpnRuntime.Lock()
+	if vpnRuntime.session != nil {
+		vpnRuntime.Unlock()
+		engine.Close()
+		t.Fatal("unexpected active tunnel")
+	}
+	vpnRuntime.session = s
+	vpnRuntime.Unlock()
+	defer s.Stop()
+	check()
+	if ActiveVPNServer() != "hy2" {
+		t.Fatal("probe changed the active exit")
 	}
 }

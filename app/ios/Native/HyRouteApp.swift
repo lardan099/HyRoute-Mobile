@@ -273,33 +273,29 @@ struct ProfileRow: View {
   let profile: VPNProfile
   var selected = false
   var status: String?
+  var compact = false
   @Environment(\.dynamicTypeSize) private var typeSize
 
   var body: some View {
     HStack(spacing: 9) {
-      HStack(spacing: 4) {
-        Circle().fill(selected ? Color.orange : Color.clear).frame(width: 8, height: 8)
-        if let flag = profile.flag {
-          Text(String(flag)).font(.system(size: 34)).fixedSize()
-            .frame(width: 26, height: 26).clipShape(Circle())
-        } else {
-          Image(systemName: profile.balance == true ? "square.stack.3d.up" : "globe")
-            .font(.system(size: 20)).foregroundStyle(HyStyle.accent).frame(width: 26, height: 26)
-        }
-      }
-      .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
-        Text(profile.rowTitle).font(.body.weight(selected ? .medium : .regular))
-          .foregroundStyle(HyStyle.ink).lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+        Text(profile.displayTitle).font(.body.weight(selected ? .semibold : .regular))
+          .foregroundStyle(selected ? HyStyle.accent : HyStyle.ink).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
           .accessibilityLabel(profile.title)
-        Text(profile.missing == true ? "Сервер недоступен" : profile.serverLabel)
-          .font(.caption2).foregroundStyle(HyStyle.muted)
-          .fixedSize(horizontal: false, vertical: true)
+        if !compact || profile.missing == true {
+          Text(profile.missing == true ? "Сервер недоступен" : profile.serverLabel)
+            .font(.caption).foregroundStyle(HyStyle.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
         if let status {
           Text(status).font(.caption).foregroundStyle(HyStyle.muted)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
+      if selected {
+        Image(systemName: "checkmark").font(.subheadline.weight(.semibold))
+          .foregroundStyle(HyStyle.accent).accessibilityHidden(true)
+      }
     }
     .frame(minHeight: 44)
     .contentShape(Rectangle())

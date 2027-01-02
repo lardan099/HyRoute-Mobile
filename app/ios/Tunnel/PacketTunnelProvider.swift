@@ -22,6 +22,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var chainRecovery = ChainRecoveryPolicy()
   private var probe: NSObject?
   private var probeToken: UUID?
+  private var probeTransfer = ProbeTransfer()
   private var generation = 0
   private var pendingGeodata: (token: UUID, request: StartRequest)?
   private lazy var journalPath = VPNStorage.providerJournal()
@@ -221,6 +222,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private func cancelProbe() {
+    probeTransfer = ProbeTransfer()
     if let probe { HyRouteCancelProbe(probe) }
     probe = nil
     probeToken = nil
@@ -323,20 +325,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       }
       switch command.action {
+      case .upload:
+        completionHandler?(self.probeTransfer.append(command))
+        return
+      case .page:
+        completionHandler?(self.probeTransfer.reply(command))
+        return
       case .start:
+        guard let state = self.probeTransfer.take(command), let scope = command.scope, let id = command.id else {
+          completionHandler?(nil)
+          return
+        }
         if let probe = self.probe { HyRouteCancelProbe(probe) }
         self.probeToken = command.token
-        if let state = command.state, let scope = command.scope, let id = command.id {
-          self.probe = HyRouteStartProbe(state, scope, id, self.journalPath)
-        } else {
-          self.probe = nil
-        }
+        self.probe = HyRouteStartProbe(state, scope, id, self.journalPath)
       case .status:
         guard self.probeToken == command.token else {
           completionHandler?(nil)
           return
         }
       case .cancel:
+        self.probeTransfer.cancel(command.token)
         if self.probeToken == command.token {
           if let probe = self.probe { HyRouteCancelProbe(probe) }
           self.probe = nil
@@ -346,7 +355,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       }
       let snapshot = self.probe.flatMap { HyRouteProbeSnapshot($0) }
-      completionHandler?(snapshot.map { Data($0.utf8) })
+      completionHandler?(snapshot.flatMap { self.probeTransfer.reply(command, snapshot: Data($0.utf8)) })
     }
   }
 

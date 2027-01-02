@@ -123,16 +123,16 @@ struct Dashboard: View {
         Button { choosingProfile = true } label: {
           HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-              Text("Основной профиль").font(.footnote).foregroundStyle(HyStyle.connectionDetail)
-              Text(profile.displayTitle).font(.title2.weight(.semibold))
+              Text(profile.displayTitle).font(.title3.weight(.semibold))
                 .tracking(-0.4)
                 .foregroundStyle(HyStyle.onConnection)
                 .fixedSize(horizontal: false, vertical: true)
-              Text(profile.serverLabel).font(.footnote).foregroundStyle(HyStyle.connectionDetail)
               if let via {
-                Label("Через \(via)", systemImage: "link")
-                  .font(.footnote).foregroundStyle(HyStyle.connectionDetail)
+                Text("Через \(via)")
+                  .font(.subheadline).foregroundStyle(HyStyle.connectionDetail)
                   .fixedSize(horizontal: false, vertical: true)
+              } else {
+                Text(profile.transport).font(.subheadline).foregroundStyle(HyStyle.connectionDetail)
               }
             }
             Spacer(minLength: 8)
@@ -189,12 +189,7 @@ private struct DashboardSubscription: View {
             VStack(alignment: .leading, spacing: 2) {
               Text(item.name).font(.body.weight(.medium)).foregroundStyle(HyStyle.ink)
                 .fixedSize(horizontal: false, vertical: true)
-              if let updated = item.refreshedAt, updated > 0 {
-                Text(Date(timeIntervalSince1970: Double(updated)).formatted(date: .numeric, time: .standard))
-                  .font(.caption2.monospacedDigit()).foregroundStyle(HyStyle.muted)
-              } else {
-                Text("Доступно \(available.count)").font(.caption).foregroundStyle(HyStyle.muted)
-              }
+              Text("Доступно \(available.count)").font(.caption).foregroundStyle(HyStyle.muted)
             }
             Spacer(minLength: 0)
           }
@@ -257,7 +252,7 @@ private struct DashboardSubscription: View {
         }
         ForEach(available) { profile in
           profileRow(profile)
-          Divider().overlay(HyStyle.stroke).padding(.leading, 55).padding(.trailing, 15)
+          Divider().overlay(HyStyle.stroke).padding(.horizontal, 15)
         }
         NavigationLink {
           SubscriptionPage(client: client, id: item.id, measurements: measurements)
@@ -339,7 +334,7 @@ private struct DashboardSubscription: View {
     return HStack(spacing: 0) {
       Button { Task { _ = await client.select(profile.id) } } label: {
         HStack(spacing: 6) {
-          ProfileRow(profile: profile, selected: selected, status: best == nil ? delay : nil)
+          ProfileRow(profile: profile, selected: selected, status: best == nil ? delay : nil, compact: true)
           if let best {
             Text("\(best) мс").font(.caption.monospacedDigit()).foregroundStyle(HyStyle.success)
               .fixedSize().accessibilityHidden(true)
@@ -360,6 +355,6 @@ private struct DashboardSubscription: View {
       .accessibilityLabel("Сведения о сервере \(profile.title)")
       .accessibilityIdentifier("dashboard-info-\(profile.id)")
     }
-    .padding(.leading, 8).padding(.trailing, 3).padding(.vertical, 1)
+    .padding(.leading, 15).padding(.trailing, 3).padding(.vertical, 1)
   }
 }

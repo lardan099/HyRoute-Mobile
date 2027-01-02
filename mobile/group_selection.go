@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 )
@@ -30,6 +31,7 @@ type serverGroupRoute struct {
 	toleranceMS  int64
 	chainExit    string
 	hysteriaExit bool
+	endpoint     xnet.Destination
 	onDemand     bool
 }
 
@@ -168,6 +170,12 @@ func (c *serverGroupSelector) probeRound(instance *core.Instance, url string, sl
 				OutboundTag: tag, Alive: status == http.StatusNoContent, Delay: max(1, time.Since(started).Milliseconds()),
 			}
 			c.mu.Lock()
+			// A live failure may have been confirmed while this isolated
+			// measurement was running. Don't put a stalled session back.
+			if !live && c.verifyLive[tag] {
+				c.mu.Unlock()
+				return
+			}
 			if result.Alive && live {
 				delete(c.verifyLive, tag)
 			}
@@ -253,7 +261,11 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 		}
 		path := c.udpPaths[tag]
 		c.mu.Unlock()
-		if (failed.tag != "" && failed.tag != tag) || time.Since(*lastCheck) < chainRetryMin {
+		minimum := chainRetryMin
+		if failed.udp {
+			minimum = 300 * time.Millisecond
+		}
+		if (failed.tag != "" && failed.tag != tag) || time.Since(*lastCheck) < minimum {
 			continue
 		}
 		select {
@@ -264,8 +276,9 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 		*lastCheck = time.Now()
 		timeout := groupProbeTimeout
 		if failed.udp {
-			// Leave time for the client's next QUIC Initial retransmission.
-			timeout = 1800 * time.Millisecond
+			if other, wait := c.alternative(tag); other != "" {
+				timeout = wait
+			}
 		}
 		var before uint64
 		if path != nil {

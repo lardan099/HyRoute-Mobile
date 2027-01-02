@@ -20,6 +20,7 @@ import (
 // Only subsequent packets use the replacement. Never replay application data.
 type chainOutbound struct {
 	proxy.Outbound
+	network  *vpnConfiguration
 	instance *core.Instance
 	checks   map[string]*serverGroupSelector
 	group    string
@@ -91,6 +92,9 @@ func (p *chainOutbound) Process(ctx context.Context, link *transport.Link, diale
 	obs := session.OutboundsFromContext(ctx)
 	target := obs[len(obs)-1].Target
 	group := p.checks[p.group]
+	if target.Network == xnet.Network_TCP && group != nil && session.InboundFromContext(ctx) != nil {
+		return p.forwardTCP(ctx, link, group, target)
+	}
 	if target.Network != xnet.Network_UDP || group == nil {
 		return p.Outbound.Process(ctx, link, dialer)
 	}
@@ -128,7 +132,7 @@ func (p *chainOutbound) relay(ctx context.Context, dispatcher routing.Dispatcher
 	defer common.Interrupt(path.Reader)
 	defer common.Interrupt(path.Writer)
 	down := chainPackets(ctx, path.Reader)
-	const responseWait = 550 * time.Millisecond
+	const responseWait = 120 * time.Millisecond
 	timer := time.NewTimer(responseWait)
 	defer timer.Stop()
 	var check <-chan time.Time
@@ -150,7 +154,7 @@ func (p *chainOutbound) relay(ctx context.Context, dispatcher routing.Dispatcher
 				if err := path.Writer.WriteMultiBuffer(pkt.data); err != nil {
 					return false, err
 				}
-				if check == nil && (pending >= 2 || large) {
+				if check == nil && (pending >= 2 || large || target.Port == 53) {
 					timer.Reset(responseWait)
 					check = timer.C
 				}

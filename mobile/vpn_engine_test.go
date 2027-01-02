@@ -376,7 +376,7 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 			})
 		}
 	})
-	for _, mode := range []string{"Media", "MediaHandshake", "MediaAndroid"} {
+	for _, mode := range []string{"Media", "MediaHandshake", "MediaAndroid", "MediaChapter", "MediaProbe"} {
 		t.Run(mode, func(t *testing.T) {
 			via := exit
 			via.Ports = "443"
@@ -391,7 +391,11 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 				Settings:      clientSettings{Selected: via.ID, Routing: json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"hy2":"entry"}}`)},
 				ServerGroups:  []serverGroup{{ID: "entry", Name: "Entry", Primary: []string{entry.ID}, Reserve: other.ID}},
 			}
-			testChainMedia(t, encodeNetworkTestState(t, state), stall, mode == "MediaHandshake", mode == "MediaAndroid")
+			if mode == "MediaProbe" {
+				testChainMeasurement(t, state)
+				return
+			}
+			testChainMedia(t, encodeNetworkTestState(t, state), stall, mode)
 		})
 	}
 	t.Run("GroupToGecko", func(t *testing.T) {

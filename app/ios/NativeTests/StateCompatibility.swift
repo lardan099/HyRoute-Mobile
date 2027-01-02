@@ -53,6 +53,10 @@ struct StateCompatibility {
       """#.utf8))
     precondition(gecko.flag == "🇳🇱" && gecko.rowTitle == "Нидерланды | Тест")
     precondition(gecko.matches("gecko") && gecko.serverLabel == "HYSTERIA2 / GECKO / UDP")
+    let exit = try JSONDecoder().decode(VPNProfile.self, from: Data(#"""
+      {"id":"exit","name":"🇸🇪 Стокгольм | Hysteria 2 | example.org:8443","host":"example.org"}
+      """#.utf8))
+    precondition(exit.displayTitle == "🇸🇪 Стокгольм" && exit.matches("8443"))
     precondition(state.selected?.serverLabel == "VLESS")
     let encoded = try JSONEncoder().encode(state.settings)
     let decoded = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]

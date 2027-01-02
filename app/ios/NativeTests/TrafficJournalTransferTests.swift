@@ -9,6 +9,32 @@ struct TrafficJournalTransferTests {
   }
 
   static func main() async throws {
+    let state = String(repeating: #"{"name":"🇸🇪 Испытание / \"тест\""}"#, count: 2500)
+    let result = Data(String(repeating: "Результат 35 мс ", count: 3500).utf8)
+    var probe = ProbeTransfer()
+    let start = ProbeCommand(action: .start, token: UUID(), scope: "subscription", id: "local", state: state)
+    let received = try await start.exchange { message in
+      precondition(message.count <= 4096)
+      let command = try JSONDecoder().decode(ProbeCommand.self, from: message)
+      switch command.action {
+      case .upload:
+        return probe.append(command)!
+      case .start:
+        precondition(probe.take(command) == state)
+        return probe.reply(command, snapshot: result)!
+      case .page:
+        let chunk = probe.reply(command)!
+        precondition(chunk.count <= 4096)
+        return chunk
+      default: preconditionFailure("Unexpected probe command")
+      }
+    }
+    precondition(received == result)
+    let upload = ProbeCommand(action: .upload, token: UUID(), offset: 0, chunk: Data([1, 2]))
+    precondition(probe.append(upload) == Data([1]))
+    precondition(probe.append(ProbeCommand(action: .upload, token: UUID(), offset: 2, chunk: Data([3]))) == nil)
+    probe.cancel(upload.token)
+    precondition(probe.take(ProbeCommand(action: .start, token: upload.token, offset: 2)) == nil)
     let events = (1...120).map {
       Event(id: $0, profile: String(repeating: "Франкфурт 🌍 ", count: 9),
             destination: "server-\($0).example.test:443")

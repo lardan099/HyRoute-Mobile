@@ -15,6 +15,7 @@ import (
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
 	"github.com/lardan099/hyroute-mobile/internal/rules"
 	"github.com/lardan099/hyroute-mobile/internal/vless"
+	xnet "github.com/xtls/xray-core/common/net"
 )
 
 const vpnDNS = "1.1.1.1"
@@ -300,6 +301,13 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 			if entries, ok := groups[upstream+"-balancer"]; ok && entries.chainExit == "" && entries.needsProbes() {
 				tag := target.tag + "-balancer"
 				paths := serverGroupRoute{chainExit: target.tag, hysteriaExit: !profile.IsVLESS(), toleranceMS: entries.toleranceMS}
+				if paths.hysteriaExit {
+					ports, err := hysteria.ParsePorts(profile.Ports)
+					if err != nil {
+						return nil, errVPNUnsupported
+					}
+					paths.endpoint = xnet.TCPDestination(xnet.IPAddress(ip.AsSlice()), xnet.Port(ports[0].From))
+				}
 				for i, entry := range entries.candidates() {
 					path := fmt.Sprintf("%s-via-%d", target.tag, i)
 					out, err := profileOutbound(profile, ip, path)

@@ -80,6 +80,7 @@ func (probeOutbound) Process(ctx context.Context, link *transport.Link, _ intern
 type probeTarget struct {
 	profile hysteria.Profile
 	node    *vless.Node
+	chain   *clientState
 }
 
 type probeResult struct {
@@ -122,6 +123,17 @@ func startProbe(raw, scope, id, journal, targetURL string) (*ProbeBatch, error) 
 	}
 	var targets []probeTarget
 	var results []probeResult
+	var routes routingConfig
+	if data := state.Settings.Routing; len(data) != 0 && json.Unmarshal(data, &routes) != nil {
+		return nil, errVPNRules
+	}
+	targetFor := func(profile hysteria.Profile, node *vless.Node) probeTarget {
+		target := probeTarget{profile: profile, node: node}
+		if node == nil && routes.ViaProfiles[profile.ID] != "" {
+			target.chain = &state
+		}
+		return target
+	}
 	if len(state.ServerGroups) > 0 {
 		servers, _ := state.groupCandidates()
 		for _, group := range state.ServerGroups {
@@ -133,7 +145,7 @@ func startProbe(raw, scope, id, journal, targetURL string) (*ProbeBatch, error) 
 				if !ok {
 					continue
 				}
-				targets = append(targets, probeTarget{profile: candidate.profile, node: candidate.node})
+				targets = append(targets, targetFor(candidate.profile, candidate.node))
 				results = append(results, probeResult{ProfileID: group.ID, Name: candidate.profile.Name, Host: candidate.profile.Host, Status: "pending"})
 			}
 		}
@@ -147,7 +159,7 @@ func startProbe(raw, scope, id, journal, targetURL string) (*ProbeBatch, error) 
 				continue
 			}
 			if profile.Balance == nil {
-				targets = append(targets, probeTarget{profile: profile})
+				targets = append(targets, targetFor(profile, nil))
 				results = append(results, probeResult{ProfileID: profile.ID, Name: profile.Name, Host: profile.Host, Status: "pending"})
 				continue
 			}
@@ -244,6 +256,9 @@ func (p probeTarget) measure(ctx context.Context, url string, active *core.Insta
 }
 
 func (p probeTarget) diagnose(ctx context.Context, url string, active *core.Instance, udpAddr netip.AddrPort, lookup addressLookup) probeResult {
+	if p.chain != nil {
+		return p.diagnoseChain(ctx, url, active, udpAddr)
+	}
 	host := p.profile.Host
 	if p.node != nil {
 		host = p.node.Host
@@ -309,6 +324,10 @@ func (p probeTarget) checkAddress(ctx, httpCtx context.Context, ip netip.Addr, u
 		return probeResult{Status: "configuration"}
 	}
 	defer closeProbe()
+	return measureRoute(ctx, httpCtx, url, dial, udpAddr)
+}
+
+func measureRoute(ctx, httpCtx context.Context, url string, dial probeDial, udpAddr netip.AddrPort) probeResult {
 	status, ms := measureHTTP(httpCtx, url, dial)
 	result := probeResult{Status: status, Millis: ms}
 	if udpAddr.IsValid() {
@@ -326,7 +345,7 @@ func measureHTTP(ctx context.Context, url string, dial probeDial) (string, int64
 	failure := make(probeFailure, 1)
 	transport := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
 			dest, err := xnet.ParseDestination("tcp:" + addr)
 			if err != nil {
 				return nil, err
@@ -361,6 +380,8 @@ func measureHTTP(ctx context.Context, url string, dial probeDial) (string, int64
 
 func startProbeOutbound(active *core.Instance, config []byte, tag string) (func(context.Context, xnet.Destination) (net.Conn, error), func(), error) {
 	if active == nil {
+		offlineProbe.RLock()
+		defer offlineProbe.RUnlock()
 		vpnRuntime.Lock()
 		if vpnRuntime.session == nil {
 			instance, err := core.StartInstance("json", config)
