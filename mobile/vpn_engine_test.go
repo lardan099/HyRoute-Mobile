@@ -376,6 +376,152 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 			})
 		}
 	})
+	t.Run("GroupToGecko", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			android, silent bool
+		}{{"iOS", false, false}, {"Android", true, false}, {"SilentUDP", false, true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				android := tc.android
+				// Only the entries know the ports of the local Gecko listeners.
+				// Each uses the same exit credentials and a distinct test origin
+				// to make the actual entry observable in the response.
+				via := exit
+				via.Ports = "443"
+				via.Obfs = hysteria.Obfs{Type: "gecko", Password: "test-mask"}
+				servers := []hysteria.Profile{via}
+				var probes [3]atomic.Int32
+				var fast *httptest.Server
+				var stallFast func()
+				var down atomic.Bool
+				for i, name := range []string{"slow", "fast", "reserve"} {
+					origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path == "/probe" {
+							probes[i].Add(1)
+							if i == 0 {
+								time.Sleep(150 * time.Millisecond)
+								if down.Load() {
+									w.WriteHeader(503)
+									return
+								}
+							}
+							w.WriteHeader(204)
+							return
+						}
+						_, _ = io.WriteString(w, name)
+					}))
+					t.Cleanup(origin.Close)
+					if i == 1 {
+						fast = origin
+					}
+					port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`, origin.Listener.Addr().String())
+					if i == 1 {
+						relay, stall := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), 0)
+						port, stallFast = int(relay.Port()), stall
+					}
+					entry := startRealityEntry(t, tlsFixture.Listener.Addr().String(), port, vless.FlowVision)
+					entry.ID, entry.Name = name, name
+					servers = append(servers, entry)
+				}
+				state := clientState{
+					Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: servers}}},
+					Settings:      clientSettings{Selected: via.ID, Routing: json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"hy2":"entry"}}`)},
+					ServerGroups:  []serverGroup{{ID: "entry", Name: "Entry", Primary: []string{"slow", "fast"}, Reserve: "reserve", ToleranceMS: 500}},
+				}
+				plan, err := NewVPNPlan(encodeNetworkTestState(t, state), android)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := plan.configuration(t.Context(), false, vpnResolveForTest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.groupProbeURL = "http://127.0.0.1:1/probe"
+				instance, err := cfg.start(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer instance.Close()
+				transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+					dest, err := xnet.ParseDestination("tcp:" + addr)
+					if err != nil {
+						return nil, err
+					}
+					ctx = xctx.ContextWithID(ctx, 35)
+					return core.Dial(session.ContextWithInbound(ctx, &session.Inbound{Tag: "hyroute-tun"}), instance, dest)
+				}}
+				defer transport.CloseIdleConnections()
+				client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+				// Stop the socket used by the initial measurement. User traffic
+				// must open its own session on the winning route.
+				deadline := time.Now().Add(3 * time.Second)
+				for probes[1].Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if probes[1].Load() == 0 {
+					t.Fatal("no initial probe through the fast entry")
+				}
+				time.Sleep(50 * time.Millisecond)
+				if !tc.silent {
+					stallFast()
+				}
+				get := func() string {
+					resp, err := client.Get("http://127.0.0.1:1/traffic")
+					if err != nil {
+						return err.Error()
+					}
+					defer resp.Body.Close()
+					body, _ := io.ReadAll(resp.Body)
+					return string(body)
+				}
+				if got := get(); got != "fast" {
+					t.Fatalf("first entry = %q", got)
+				}
+				for i := range probes {
+					if probes[i].Load() == 0 {
+						t.Fatalf("missing full probe via entry %d", i)
+					}
+				}
+				if !android && (len(cfg.health.tags) != 1 || cfg.health.tags[plan.tags[via.ID]] == nil) {
+					t.Fatal("health check must track the logical exit")
+				}
+				await := func(want string, limit time.Duration) {
+					t.Helper()
+					start := time.Now()
+					for {
+						got := get()
+						if got == want {
+							t.Logf("selected %s after %s", want, time.Since(start))
+							return
+						}
+						if time.Since(start) > limit {
+							t.Fatalf("wanted %s, got %q; probes %d %d %d", want, got, probes[0].Load(), probes[1].Load(), probes[2].Load())
+						}
+						time.Sleep(100 * time.Millisecond)
+					}
+				}
+				if tc.silent {
+					// No error is delivered by the relay. The active path check
+					// must notice the loss even without a new user request.
+					stallFast()
+					time.Sleep(chainRecheckInterval + groupProbeTimeout + time.Second)
+					if got := get(); got != "slow" {
+						t.Fatalf("silent UDP stall retained the broken route: %s", got)
+					}
+					return
+				}
+				fast.Close()
+				if got := get(); got == "fast" {
+					t.Fatal("closed origin served traffic")
+				}
+				await("slow", 5*time.Second)
+				down.Store(true)
+				await("reserve", 13*time.Second)
+				down.Store(false)
+				await("slow", 7*time.Second)
+			})
+		}
+	})
 	t.Run("ViaVisionUDP443", func(t *testing.T) {
 		const credential = "00000000-0000-4000-8000-000000000003"
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")

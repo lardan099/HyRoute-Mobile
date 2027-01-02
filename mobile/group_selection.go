@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 )
 
@@ -19,21 +20,36 @@ const (
 	groupProbeInterval       = 30 * time.Second
 	groupProbeTimeout        = 3 * time.Second
 	maxConcurrentGroupProbes = 16
+	chainRecheckInterval     = 8 * time.Second
+	chainRetryMin            = 2 * time.Second
 )
 
 type serverGroupRoute struct {
 	primary     []string
 	fallback    string
 	toleranceMS int64
+	chainExit   string
+	onDemand    bool
+}
+
+func (g serverGroupRoute) candidates() []string {
+	if g.fallback != "" && !slices.Contains(g.primary, g.fallback) {
+		return append(slices.Clone(g.primary), g.fallback)
+	}
+	return g.primary
 }
 
 type serverGroupSelector struct {
 	serverGroupRoute
-	ready    sync.Once
-	ctx      context.Context
-	mu       sync.Mutex
-	current  string
-	statuses []*observatory.OutboundStatus
+	ready        sync.Once
+	ctx          context.Context
+	mu           sync.Mutex
+	current      string
+	statuses     []*observatory.OutboundStatus
+	activate     chan struct{}
+	recheck      chan string
+	reserveAlive bool
+	verifyLive   map[string]bool
 }
 
 func (r *vpnFlowRouter) prepareGroupChecks(ctx context.Context) {
@@ -48,6 +64,17 @@ func (r *vpnFlowRouter) prepareGroupChecks(ctx context.Context) {
 			serverGroupRoute: group,
 			ctx:              groupContext,
 			statuses:         make([]*observatory.OutboundStatus, len(group.primary)),
+		}
+		check := r.groupChecks[tag]
+		if group.onDemand {
+			check.activate = make(chan struct{})
+		}
+		if group.chainExit != "" {
+			check.recheck = make(chan string, 1)
+			check.verifyLive = make(map[string]bool)
+			if r.journal != nil {
+				r.journal.chainChecks[tag] = check
+			}
 		}
 	}
 }
@@ -64,7 +91,7 @@ func (r *vpnFlowRouter) startGroupChecks(instance *core.Instance) {
 	}
 }
 
-func (c *serverGroupSelector) needsProbes() bool {
+func (c serverGroupRoute) needsProbes() bool {
 	return len(c.primary) > 1 || (len(c.primary) == 1 && c.primary[0] != c.fallback)
 }
 
@@ -72,7 +99,12 @@ func (c *serverGroupSelector) selectOutbound() string {
 	if !c.needsProbes() {
 		return c.fallback
 	}
-	c.ready.Do(c.awaitResults)
+	c.ready.Do(func() {
+		if c.activate != nil {
+			close(c.activate)
+		}
+		c.awaitResults()
+	})
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if tag := c.pickMeasured(c.statuses); tag != "" {
@@ -82,30 +114,19 @@ func (c *serverGroupSelector) selectOutbound() string {
 }
 
 func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots chan struct{}) {
-	for c.ctx.Err() == nil {
-		var probes sync.WaitGroup
-		for index, tag := range c.primary {
-			// Queue work before spawning a goroutine, even for large groups.
-			select {
-			case slots <- struct{}{}:
-			case <-c.ctx.Done():
-				probes.Wait()
-				return
-			}
-			probes.Go(func() {
-				defer func() { <-slots }()
-				ctx, cancel := context.WithTimeout(c.ctx, groupProbeTimeout)
-				defer cancel()
-				started := time.Now()
-				status := vpnProbeHTTPStatus(ctx, instance, tag, url)
-				c.mu.Lock()
-				c.statuses[index] = &observatory.OutboundStatus{
-					OutboundTag: tag, Alive: status == http.StatusNoContent, Delay: max(1, time.Since(started).Milliseconds()),
-				}
-				c.mu.Unlock()
-			})
+	if c.activate != nil {
+		select {
+		case <-c.activate:
+		case <-c.ctx.Done():
+			return
 		}
-		probes.Wait()
+	}
+	if c.chainExit != "" {
+		c.monitorChain(instance, url, slots)
+		return
+	}
+	for c.ctx.Err() == nil {
+		c.probeRound(instance, url, slots, c.primary)
 		timer := time.NewTimer(groupProbeInterval)
 		select {
 		case <-c.ctx.Done():
@@ -113,6 +134,137 @@ func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots
 			return
 		case <-timer.C:
 		}
+	}
+}
+
+func (c *serverGroupSelector) probeRound(instance *core.Instance, url string, slots chan struct{}, tags []string) {
+	var probes sync.WaitGroup
+	defer probes.Wait()
+	for index, tag := range tags {
+		// Queue work before spawning a goroutine, even for large groups.
+		select {
+		case slots <- struct{}{}:
+		case <-c.ctx.Done():
+			return
+		}
+		probes.Go(func() {
+			defer func() { <-slots }()
+			ctx, cancel := context.WithTimeout(c.ctx, groupProbeTimeout)
+			defer cancel()
+			// A new QUIC connection can succeed while the one used by the
+			// application is still stalled. Require that path to recover first.
+			c.mu.Lock()
+			live := c.verifyLive[tag]
+			c.mu.Unlock()
+			if c.chainExit != "" && !live {
+				ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "hyroute-chain-probe"})
+			}
+			started := time.Now()
+			status := vpnProbeHTTPStatus(ctx, instance, tag, url)
+			result := &observatory.OutboundStatus{
+				OutboundTag: tag, Alive: status == http.StatusNoContent, Delay: max(1, time.Since(started).Milliseconds()),
+			}
+			c.mu.Lock()
+			if result.Alive && live {
+				delete(c.verifyLive, tag)
+			}
+			if index < len(c.primary) {
+				c.statuses[index] = result
+			} else {
+				c.reserveAlive = result.Alive
+			}
+			c.mu.Unlock()
+		})
+	}
+}
+
+// A destination may reject a connection even when the chain works.
+// Coalesce errors and verify the current path before switching.
+func (c *serverGroupSelector) requestCheck(tag string) {
+	select {
+	case c.recheck <- tag:
+	default:
+	}
+}
+
+func (c *serverGroupSelector) monitorChain(instance *core.Instance, url string, slots chan struct{}) {
+	tags := c.candidates()
+	retry := chainRetryMin
+	first := true
+	var lastCheck time.Time
+	for c.ctx.Err() == nil {
+		c.probeRound(instance, url, slots, tags)
+		c.mu.Lock()
+		if first {
+			// A partial first batch can start serving traffic early. Compare
+			// all candidates once before enforcing the switch threshold.
+			c.current = ""
+			first = false
+		}
+		primary := c.pickMeasured(c.statuses)
+		reserveAlive := c.reserveAlive
+		c.mu.Unlock()
+		delay := groupProbeInterval
+		if primary == "" {
+			delay = retry
+			retry = min(2*retry, groupProbeInterval)
+			if reserveAlive {
+				delay = min(delay, chainRecheckInterval)
+			}
+		} else {
+			retry = chainRetryMin
+		}
+		c.watchChain(instance, url, slots, delay, &lastCheck)
+	}
+}
+
+func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, slots chan struct{}, delay time.Duration, lastCheck *time.Time) {
+	next := time.NewTimer(delay)
+	defer next.Stop()
+	check := time.NewTicker(chainRecheckInterval)
+	defer check.Stop()
+	for {
+		var failed string
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-next.C:
+			return
+		case failed = <-c.recheck:
+		case <-check.C:
+		}
+		c.mu.Lock()
+		tag := c.current
+		if tag == "" {
+			tag = c.fallback
+		}
+		c.mu.Unlock()
+		if (failed != "" && failed != tag) || time.Since(*lastCheck) < chainRetryMin {
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-c.ctx.Done():
+			return
+		}
+		*lastCheck = time.Now()
+		ctx, cancel := context.WithTimeout(c.ctx, groupProbeTimeout)
+		status := vpnProbeHTTPStatus(ctx, instance, tag, url)
+		cancel()
+		<-slots
+		if status == http.StatusNoContent {
+			continue
+		}
+		c.mu.Lock()
+		c.verifyLive[tag] = true
+		if i := slices.Index(c.primary, tag); i >= 0 {
+			c.statuses[i] = nil
+		} else {
+			c.reserveAlive = false
+		}
+		c.pickMeasured(c.statuses)
+		c.mu.Unlock()
+		return
 	}
 }
 

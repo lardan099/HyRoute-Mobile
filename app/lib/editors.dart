@@ -883,6 +883,11 @@ class _ChainEditorState extends State<ChainEditor> {
                     ? null
                     : (value) => setState(() => _makePrimary = value),
               ),
+            if (entry?.protocol == 'Группа серверов' && exit?.balance == false)
+              Text(
+                'HyRoute сравнивает задержку через каждый вход группы. При сбое меняется только вход. Выходной профиль остаётся прежним.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             if (exit?.protocol == 'Hysteria 2')
               Text(
                 'Для Hysteria 2 первый сервер должен пропускать UDP.',

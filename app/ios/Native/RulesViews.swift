@@ -620,7 +620,12 @@ private struct ChainForm: View {
         }
       } footer: {
         VStack(alignment: .leading, spacing: 4) {
-          Text("Цепочка используется при выборе выходного профиля на главной или в правиле.")
+          if client.state.serverGroups?.contains(where: { $0.id == entry }) == true,
+             client.state.chainProfiles.contains(where: { $0.id == exit && $0.balance != true }) {
+            Text("HyRoute сравнивает задержку через каждый вход группы. При сбое меняется только вход. Выходной профиль остаётся прежним.")
+          } else {
+            Text("Цепочка используется при выборе выходного профиля на главной или в правиле.")
+          }
           if client.state.chainProfiles.first(where: { $0.id == exit })?.transport == "Hysteria 2" {
             Text("Для Hysteria 2 первый сервер должен пропускать UDP.")
           }

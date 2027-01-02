@@ -133,8 +133,9 @@ type trafficContextKey struct{}
 type trafficFlowKey struct{}
 
 type trafficConfiguration struct {
-	network *vpnConfiguration
-	proxies []trafficProxy
+	network     *vpnConfiguration
+	proxies     []trafficProxy
+	chainChecks map[string]*serverGroupSelector
 }
 
 type trafficProxy struct {
@@ -159,17 +160,25 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return &trafficOutbound{Outbound: outbound.(proxy.Outbound), network: state.network, tag: target.tag, label: target.label}, nil
+		return &trafficOutbound{Outbound: outbound.(proxy.Outbound), network: state.network, tag: target.tag, label: target.label, checks: state.chainChecks}, nil
 	}))
 }
 
 func (p *vpnConfiguration) instrumentTraffic(ctx context.Context, config *core.Config) context.Context {
-	if p.traffic == nil {
+	paths := make(map[string]bool)
+	for _, group := range p.groups {
+		if group.chainExit != "" {
+			for _, path := range group.candidates() {
+				paths[path] = true
+			}
+		}
+	}
+	if p.traffic == nil && len(paths) == 0 {
 		return ctx
 	}
-	state := trafficConfiguration{network: p, proxies: make([]trafficProxy, len(config.Outbound))}
+	state := trafficConfiguration{network: p, proxies: make([]trafficProxy, len(config.Outbound)), chainChecks: make(map[string]*serverGroupSelector)}
 	for i, outbound := range config.Outbound {
-		if outbound.Tag == probeTag {
+		if outbound.Tag == probeTag || (p.traffic == nil && !paths[outbound.Tag]) {
 			continue
 		}
 		state.proxies[i] = trafficProxy{tag: outbound.Tag, label: p.labels[outbound.Tag], config: outbound.ProxySettings}
@@ -180,6 +189,7 @@ func (p *vpnConfiguration) instrumentTraffic(ctx context.Context, config *core.C
 
 type trafficOutbound struct {
 	proxy.Outbound
+	checks  map[string]*serverGroupSelector
 	label   string
 	network *vpnConfiguration
 	tag     string
@@ -187,11 +197,24 @@ type trafficOutbound struct {
 
 func (p *trafficOutbound) Close() error { return common.Close(p.Outbound) }
 
-func (p *trafficOutbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (p *trafficOutbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (result error) {
 	journal := p.network.traffic
 	inbound := session.InboundFromContext(ctx)
+	if inbound != nil {
+		if group := p.checks[inbound.Tag]; group != nil {
+			// A refused destination can surface as a clean EOF from the
+			// tunnel. Verify the path when no response reached the app.
+			var replies atomic.Uint64
+			link = &transport.Link{Reader: link.Reader, Writer: chainResponseWriter{Writer: link.Writer, responses: &replies}}
+			defer func() {
+				if (replies.Load() == 0 && ctx.Err() == nil) || trafficError(result) != "" {
+					group.requestCheck(p.tag)
+				}
+			}()
+		}
+	}
 	flow := uint32(xctx.IDFromContext(ctx))
-	if inbound == nil || flow == 0 {
+	if journal == nil || inbound == nil || flow == 0 {
 		return p.Outbound.Process(ctx, link, dialer)
 	}
 	if p.network.health != nil && (inbound.Tag == "hyroute-tun" || p.network.balancers[inbound.Tag]) {

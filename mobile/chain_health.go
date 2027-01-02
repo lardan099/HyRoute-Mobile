@@ -194,14 +194,18 @@ func probeChain(ctx context.Context, active *core.Instance, tag, endpoint string
 }
 
 func vpnProbeHTTPStatus(ctx context.Context, active *core.Instance, tag, endpoint string) int {
+	// net/http detaches the dial context from request cancellation. Keep
+	// the original deadline for the complete tunnel probe and its sockets.
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	transport := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+		DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
 			dest, err := xnet.ParseDestination("tcp:" + address)
 			if err != nil {
 				return nil, err
 			}
-			return core.Dial(session.SetForcedOutboundTagToContext(ctx, tag), active, dest)
+			return core.Dial(session.SetForcedOutboundTagToContext(probeCtx, tag), active, dest)
 		},
 	}
 	defer transport.CloseIdleConnections()

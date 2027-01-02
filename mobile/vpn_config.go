@@ -295,6 +295,36 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 			if !ip.IsValid() {
 				return nil, errors.New("не удалось найти адрес VPN-сервера")
 			}
+			// A shared exit would pin every probe to the first QUIC session.
+			// Give each entry its own path through the same configured exit.
+			if entries, ok := groups[upstream+"-balancer"]; ok && entries.chainExit == "" && entries.needsProbes() {
+				tag := target.tag + "-balancer"
+				paths := serverGroupRoute{chainExit: target.tag, toleranceMS: entries.toleranceMS}
+				for i, entry := range entries.candidates() {
+					path := fmt.Sprintf("%s-via-%d", target.tag, i)
+					out, err := profileOutbound(profile, ip, path)
+					if err != nil {
+						return nil, errors.New("не удалось подготовить VPN-профиль")
+					}
+					setDialerProxy(out, entry)
+					outbounds = append(outbounds, out)
+					labels[path] = labels[target.tag] + " через " + labels[entry]
+					if i < len(entries.primary) {
+						paths.primary = append(paths.primary, path)
+					}
+					if entry == entries.fallback {
+						paths.fallback = path
+					}
+				}
+				// Don't probe the group on its own unless it also receives traffic.
+				entries.onDemand = true
+				groups[upstream+"-balancer"] = entries
+				groups[tag], balancers[tag] = paths, true
+				outbounds = append(outbounds, map[string]any{
+					"tag": target.tag, "protocol": "loopback", "settings": map[string]any{"inboundTag": tag},
+				})
+				continue
+			}
 			out, err := profileOutbound(profile, ip, target.tag)
 			if err != nil {
 				return nil, errors.New("не удалось подготовить VPN-профиль")
@@ -364,6 +394,16 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 	if !p.android {
 		prepared.traffic = new(trafficJournal)
 		prepared.health = newChainHealth(outbounds)
+		// Check the selected path. An abandoned entry must never cause iOS
+		// to restart a tunnel already working via a different entry.
+		for _, group := range groups {
+			if group.chainExit != "" {
+				for _, path := range group.candidates() {
+					prepared.health.tags[group.chainExit] = prepared.health.tags[path]
+					delete(prepared.health.tags, path)
+				}
+			}
+		}
 	}
 	return prepared, nil
 }

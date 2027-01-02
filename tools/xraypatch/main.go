@@ -297,7 +297,35 @@ func patchHysteria(path string) error {
 		quicConfig.OmitMaxDatagramFrameSize = false
 	}
 `)
-	return os.WriteFile(path, bytes.Replace(source, before, append(insert, before...), 1), 0644)
+	source = bytes.Replace(source, before, append(insert, before...), 1)
+	// A full-chain comparison must not keep one live QUIC session per
+	// candidate, or close the session carrying the user's traffic.
+	for _, change := range [][2]string{
+		{`"github.com/xtls/xray-core/common/net/cnc"`, `"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/session"`},
+		{"\tinitmanager.Do(func() {", `	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Tag == "hyroute-chain-probe" && !datagram {
+		probe := &client{
+			lock: make(chan struct{}, 1), instance: core.FromContext(ctx), dest: dest,
+			config: streamSettings.ProtocolSettings.(*Config),
+			tlsConfig: tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
+			socketConfig: streamSettings.SocketSettings, finalMask: streamSettings.FinalMask,
+			quicParams: streamSettings.QuicParams,
+		}
+		context.AfterFunc(ctx, func() { probe.clean(true) })
+		return probe.tcp(ctx)
+	}
+
+	initmanager.Do(func() {`},
+		// A virtual UDP stream cannot interrupt ReadFrom via SetReadDeadline.
+		{"\tc.tr.Close()\n\tc.pktConn.Close()", "\tc.pktConn.Close()\n\tc.tr.Close()"},
+		{"\t\t_ = tr.Close()\n\t\t_ = pktConn.Close()", "\t\t_ = pktConn.Close()\n\t\t_ = tr.Close()"},
+	} {
+		if !bytes.Contains(source, []byte(change[0])) {
+			return errors.New("Xray Hysteria probe patch context missing")
+		}
+		source = bytes.ReplaceAll(source, []byte(change[0]), []byte(change[1]))
+	}
+	return os.WriteFile(path, source, 0644)
 }
 
 // Vision inspects packets from both directions using the same TLS detector.
