@@ -6,9 +6,7 @@ enum VPNStorage {
   )
 
   static var providerHint: String {
-    sharedDirectory == nil
-      ? "Общая группа недоступна. Проверьте подписи приложения и расширения VPN, их App ID и группу group.io.hyroute.mobile."
-      : "Попробуйте переподключить VPN."
+    "Если ошибка повторяется, переподключите VPN."
   }
 
   static var sharedGeodata: URL? {

@@ -62,6 +62,12 @@ func testChainMedia(t *testing.T, raw string, stall func(), mode string) {
 		t.Fatal(err)
 	}
 	cfg.groupProbeURL = probe.URL
+	if mode == "MediaAuto" {
+		paths := cfg.groups[plan.tags["hy2"]+"-balancer"]
+		if !paths.hysteriaExit || len(paths.primary) != 2 || cfg.xray["burstObservatory"] != nil {
+			t.Fatal("imported entry must measure both complete paths without duplicate VLESS probes")
+		}
+	}
 	if !android {
 		cfg.traffic.enabled.Store(true)
 	}
@@ -111,7 +117,7 @@ func testChainMedia(t *testing.T, raw string, stall func(), mode string) {
 				failureAt = 0
 			}
 			for i, offset := range []int{0, 1 << 20, 12345} {
-				loss := (protocol == "HTTP3" || mode == "MediaChapter") && i == failureAt
+				loss := mode != "MediaAuto" && (protocol == "HTTP3" || mode == "MediaChapter") && i == failureAt
 				if loss {
 					stall()
 					client.Timeout = 2500 * time.Millisecond
@@ -134,7 +140,7 @@ func testChainMedia(t *testing.T, raw string, stall func(), mode string) {
 					t.Fatalf("range at %d: %v", offset, err)
 				}
 			}
-			if protocol == "HTTP3" && !android {
+			if protocol == "HTTP3" && !android && mode != "MediaAuto" {
 				var events []trafficEvent
 				if err := json.Unmarshal([]byte(cfg.traffic.snapshot()), &events); err != nil {
 					t.Fatal(err)

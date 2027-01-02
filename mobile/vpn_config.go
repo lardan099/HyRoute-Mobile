@@ -78,6 +78,7 @@ func (r *IOSVPNPlanResult) GeoCategories() string { return r.geoCategories }
 type vpnProfile struct {
 	profile          hysteria.Profile
 	tag              string
+	chainEntryOnly   bool
 	group            []groupMember
 	groupToleranceMS int64
 }
@@ -192,8 +193,12 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 			plan.packages = settings.AppPackages
 		}
 	}
-	var add func(string) error
-	add = func(id string) error {
+	standalone := make(map[string]bool)
+	var add func(string, bool) error
+	add = func(id string, hysteriaEntry bool) error {
+		if !hysteriaEntry {
+			standalone[id] = true
+		}
 		if id == "" || plan.tags[id] != "" {
 			return nil
 		}
@@ -202,7 +207,7 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 			return errVPNReference
 		}
 		if upstream := cfg.ViaProfiles[id]; upstream != "" {
-			if err := add(upstream); err != nil {
+			if err := add(upstream, !profile.IsVLESS() && groups[id].ID == ""); err != nil {
 				return err
 			}
 		}
@@ -216,7 +221,7 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 				if !ok || member.profile.Validate() != nil {
 					continue
 				}
-				if err := add(cfg.ViaProfiles[memberID]); err != nil {
+				if err := add(cfg.ViaProfiles[memberID], false); err != nil {
 					continue
 				}
 				target.group = append(target.group, groupMember{groupCandidate: member, reserve: memberID == group.Reserve})
@@ -232,15 +237,18 @@ func NewVPNPlan(raw string, android bool) (*VPNPlan, error) {
 		plan.profiles = append(plan.profiles, target)
 		return nil
 	}
-	if err := add(settings.Selected); err != nil {
+	if err := add(settings.Selected, false); err != nil {
 		return nil, err
 	}
 	for _, rule := range cfg.Rules {
 		if rule.Action == rules.Tunnel && (rule.Enabled == nil || *rule.Enabled) {
-			if err := add(rule.Profile); err != nil {
+			if err := add(rule.Profile, false); err != nil {
 				return nil, err
 			}
 		}
+	}
+	for i, target := range plan.profiles {
+		plan.profiles[i].chainEntryOnly = !standalone[target.profile.ID]
 	}
 	return plan, nil
 }
@@ -277,6 +285,7 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 	var observation *vless.Balance
 	balancers := make(map[string]bool)
 	groups := make(map[string]serverGroupRoute)
+	imported := make(map[string]serverGroupRoute)
 	labels := map[string]string{directTag: "Напрямую", blockTag: "Блокировка", splitDNSTag: "Раздельный DNS"}
 	resolved := make(map[string]netip.Addr)
 	resolveOnce := func(host string) netip.Addr {
@@ -298,7 +307,11 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 			}
 			// A shared exit would pin every probe to the first QUIC session.
 			// Give each entry its own path through the same configured exit.
-			if entries, ok := groups[upstream+"-balancer"]; ok && entries.chainExit == "" && entries.needsProbes() {
+			entries, manual := groups[upstream+"-balancer"]
+			if !manual && !profile.IsVLESS() {
+				entries = imported[upstream]
+			}
+			if entries.chainExit == "" && entries.needsProbes() {
 				tag := target.tag + "-balancer"
 				paths := serverGroupRoute{chainExit: target.tag, hysteriaExit: !profile.IsVLESS(), toleranceMS: entries.toleranceMS}
 				if paths.hysteriaExit {
@@ -325,8 +338,10 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 					}
 				}
 				// Don't probe the group on its own unless it also receives traffic.
-				entries.onDemand = true
-				groups[upstream+"-balancer"] = entries
+				if manual {
+					entries.onDemand = true
+					groups[upstream+"-balancer"] = entries
+				}
 				groups[tag], balancers[tag] = paths, true
 				outbounds = append(outbounds, map[string]any{
 					"tag": target.tag, "protocol": "loopback", "settings": map[string]any{"inboundTag": tag},
@@ -368,6 +383,23 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 				setDialerProxy(node.(map[string]any), upstream)
 			}
 			outbounds = append(outbounds, nodes...)
+			// A subscription's Auto profile tests VLESS alone. For Hysteria
+			// measure each complete path instead. Keep the original balancer
+			// for any standalone use, including explicit routing rules.
+			if len(nodes) > 1 {
+				entry := serverGroupRoute{}
+				for _, node := range nodes {
+					entry.primary = append(entry.primary, node.(map[string]any)["tag"].(string))
+				}
+				entry.fallback, _ = config["fallbackTag"].(string)
+				if entry.fallback == blockTag {
+					entry.fallback = entry.primary[0]
+				}
+				imported[target.tag] = entry
+				if target.chainEntryOnly {
+					continue
+				}
+			}
 			balances = append(balances, config)
 			prefixes = append(prefixes, prefix)
 			routeRules = append(routeRules, map[string]any{"type": "field", "inboundTag": []string{tag}, "balancerTag": tag})

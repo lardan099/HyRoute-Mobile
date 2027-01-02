@@ -12,6 +12,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private let worker = DispatchQueue(label: "io.hyroute.tunnel")
+  private let journalQueue = DispatchQueue(label: "io.hyroute.tunnel.journal")
   private var packetBridge: PacketBridge?
   private var session: NSObject?
   private var prepared: NSObject?
@@ -19,13 +20,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var trafficSnapshot: TrafficJournalTransfer?
   private var vpnJournalSnapshot: TrafficJournalTransfer?
   private var networkMonitor: NWPathMonitor?
+  private var memoryWarning: DispatchSourceMemoryPressure?
   private var chainRecovery = ChainRecoveryPolicy()
   private var probe: NSObject?
   private var probeToken: UUID?
   private var probeTransfer = ProbeTransfer()
   private var generation = 0
   private var pendingGeodata: (token: UUID, request: StartRequest)?
-  private lazy var journalPath = VPNStorage.providerJournal()
+  private let journalPath = VPNStorage.providerJournal()
   private lazy var geodataReceiver: GeodataReceiver? = {
     FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first.map {
       GeodataReceiver(directory: $0.appendingPathComponent("hyroute-tunnel-geo", isDirectory: true))
@@ -42,6 +44,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
       let journal = self.journalPath
       HyRouteRecordVPNEvent(journal, "vpn_provider_start")
+      self.memoryWarning?.cancel()
+      let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: self.worker)
+      pressure.setEventHandler { HyRouteRecordVPNEvent(journal, "vpn_memory_pressure") }
+      self.memoryWarning = pressure
+      pressure.resume()
       let recoveryEnabled = (self.protocolConfiguration as? NETunnelProviderProtocol)?
         .providerConfiguration?["recovery"] as? Bool == true
       let snapshot = manualState ?? (recoveryEnabled ? VPNStorage.recoveryState() : nil)
@@ -235,6 +242,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       self.cancelGeodataStart(.cancelled)
       self.networkMonitor?.cancel()
       self.networkMonitor = nil
+      self.memoryWarning?.cancel()
+      self.memoryWarning = nil
       self.cancelProbe()
       if let session = self.session { HyRouteStopVPN(session) }
       self.session = nil
@@ -250,6 +259,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   override func handleAppMessage(_ data: Data, completionHandler: ((Data?) -> Void)?) {
+    // A restart or a long DNS lookup can occupy the packet worker. The
+    // journal has its own file and needs no running Go session.
+    if data.count <= 256, let command = try? JSONDecoder().decode(TrafficCommand.self, from: data),
+       command.action == .vpnJournal {
+      journalQueue.async {
+        let path = self.journalPath
+        let reply = TrafficJournalTransfer.vpnJournalReply(command, snapshot: &self.vpnJournalSnapshot) {
+          Data(HyRouteVPNJournalEvents("", path).utf8)
+        }
+        completionHandler?(reply)
+      }
+      return
+    }
     worker.async {
       if data.count <= SwitchServerCommand.limit,
          let change = try? PropertyListDecoder().decode(SwitchServerCommand.self, from: data) {
@@ -258,14 +280,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       }
       if data.count <= 256, let command = try? JSONDecoder().decode(TrafficCommand.self, from: data) {
-        if command.action == .vpnJournal {
-          let path = self.journalPath
-          let reply = TrafficJournalTransfer.vpnJournalReply(command, snapshot: &self.vpnJournalSnapshot) {
-            Data(HyRouteVPNJournalEvents("", path).utf8)
-          }
-          completionHandler?(reply)
-          return
-        }
         guard let session = self.session else {
           completionHandler?(nil)
           return

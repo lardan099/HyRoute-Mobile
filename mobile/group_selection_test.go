@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lardan099/hyroute-mobile/internal/hysteria"
+	"github.com/lardan099/hyroute-mobile/internal/vless"
 	"github.com/xtls/xray-core/app/observatory"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -81,6 +82,42 @@ func TestLargeServerGroup(t *testing.T) {
 			}
 			if got := selector.pickMeasured(report); got != route.primary[256] {
 				t.Fatalf("fastest member at end of group was ignored: %s", got)
+			}
+		}
+	}
+}
+
+func TestImportedEntryAlsoUsedByStandaloneRule(t *testing.T) {
+	auto := hysteria.Profile{ID: "auto", Protocol: hysteria.ProtoVLESS, Balance: &vless.Balance{
+		Strategy: "leastLoad", FallbackNode: 2,
+	}}
+	for i := range 3 {
+		auto.Balance.Nodes = append(auto.Balance.Nodes, vless.Node{Host: "127.0.0.1", Port: 8080 + i,
+			Settings: vless.Settings{ID: "00000000-0000-4000-8000-000000000003", Flow: vless.FlowVision, Security: "tls"}})
+	}
+	state := clientState{
+		Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: []hysteria.Profile{
+			auto, {ID: "exit", Host: "127.0.0.1", Ports: "443", Auth: "fixture"},
+		}}}},
+		Settings: clientSettings{Selected: "exit", Routing: json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"exit":"auto"},"rules":[{"action":"tunnel","domains":["example.test"],"profile":"auto"}]}`)},
+	}
+	for _, android := range []bool{false, true} {
+		plan, err := NewVPNPlan(encodeNetworkTestState(t, state), android)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := plan.configuration(t.Context(), false, vpnResolveForTest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths := cfg.groups[plan.tags["exit"]+"-balancer"]
+		if !cfg.balancers[plan.tags["auto"]+"-balancer"] || cfg.xray["burstObservatory"] == nil ||
+			len(paths.primary) != 3 || paths.fallback != paths.primary[1] || len(cfg.hysteriaVision) != 3 {
+			t.Fatal("standalone balancer or Hysteria paths lost")
+		}
+		for _, alias := range cfg.hysteriaVision {
+			if strings.HasPrefix(alias, plan.tags["auto"]+"-node-") {
+				t.Fatal("chain alias leaked into standalone VLESS selector")
 			}
 		}
 	}

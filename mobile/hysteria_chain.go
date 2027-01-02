@@ -27,7 +27,9 @@ func (p *vpnConfiguration) addHysteriaChainEntries(outbounds []any) []any {
 		if out["protocol"] != "vless" || settings["flow"] != vless.FlowVision {
 			return ""
 		}
-		alias := tag + suffix
+		// Xray's imported balancer selects by prefix. Its standalone
+		// traffic must never match our UDP/443-only chain aliases.
+		alias := "via-hysteria-" + tag
 		chained := maps.Clone(out)
 		settings = maps.Clone(settings)
 		settings["flow"] = vless.FlowVisionUDP443

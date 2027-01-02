@@ -80,6 +80,30 @@ struct TrafficJournalTransferTests {
       return reply!
     }
     precondition(journal == payload && loads == 1 && vpnSnapshot == nil)
+    let updated = Data(payload.reversed())
+    var firstToken: UUID?
+    let retried = try await TrafficCommand.readVPNJournal { message in
+      let command = try JSONDecoder().decode(TrafficCommand.self, from: message)
+      precondition(message.count <= 256)
+      if firstToken == nil { firstToken = command.transfer }
+      if command.transfer == firstToken, command.offset != 0 { throw ProviderReply.Unavailable() }
+      let compact = command.compact == true
+      precondition(compact == (command.transfer != firstToken))
+      let reply = TrafficJournalTransfer.vpnJournalReply(command, snapshot: &vpnSnapshot) {
+        compact ? updated : payload
+      }!
+      precondition(!compact || reply.count <= 769)
+      return reply
+    }
+    precondition(retried == updated && vpnSnapshot == nil)
+    var failures = 0
+    do {
+      _ = try await TrafficCommand.readVPNJournal { _ in
+        failures += 1
+        throw ProviderReply.Unavailable()
+      }
+      preconditionFailure("An unavailable journal must report failure")
+    } catch is ProviderReply.Unavailable { precondition(failures == 2) }
     let oldProvider = try await TrafficCommand.readVPNJournal { _ in previousVersion }
     precondition(oldProvider == previousVersion)
     let oldApp = TrafficJournalTransfer.vpnJournalReply(TrafficCommand(action: .vpnJournal),

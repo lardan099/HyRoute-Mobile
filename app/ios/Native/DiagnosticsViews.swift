@@ -225,7 +225,7 @@ struct VPNJournalPage: View {
   @State private var events: [VPNJournalEvent] = []
   @State private var loading = true
   @State private var failed = false
-  @State private var providerFailed = false
+  @State private var providerIssue: String?
   @State private var reading = false
 
   var body: some View {
@@ -233,8 +233,9 @@ struct VPNJournalPage: View {
     let days = Dictionary(grouping: events) { calendar.startOfDay(for: $0.date) }
     return List {
       if loading { ProgressView("Читаем журнал") }
-      if providerFailed {
-        Text("Журнал расширения недоступен. " + VPNStorage.providerHint + " Потяните вниз, чтобы повторить запрос.")
+      if let providerIssue {
+        Text(providerIssue + (client.vpnStatus.isActiveTunnel
+          ? " Повторим запрос автоматически." : " Потяните вниз, чтобы повторить запрос."))
           .foregroundStyle(HyStyle.failure).listRowBackground(HyStyle.surface)
       }
       if failed || (!loading && events.isEmpty) {
@@ -267,11 +268,11 @@ struct VPNJournalPage: View {
       var previous: NEVPNStatus?
       while !Task.isCancelled {
         let current = client.vpnStatus
-        if previous != current || (!providerFailed && (current == .connected || current == .reasserting)) {
+        if previous != current || current == .connected || current == .reasserting {
           await load()
           previous = current
         }
-        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        do { try await Task.sleep(for: .seconds(providerIssue == nil ? 2 : 5)) } catch { return }
       }
     }
     .toolbar {
@@ -291,7 +292,7 @@ struct VPNJournalPage: View {
       let result = try await client.journal()
       guard !Task.isCancelled else { return }
       events = result.events
-      providerFailed = result.providerFailed
+      providerIssue = result.providerIssue
       failed = false
     } catch {
       guard !Task.isCancelled else { return }

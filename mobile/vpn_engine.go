@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -65,6 +67,11 @@ func (p *VPNPrepared) HasChains() bool {
 }
 
 func (p *VPNPlan) Prepare() (*VPNPrepared, error) {
+	// The iOS provider shares its process budget with Swift, the packet
+	// bridge and native libraries. Reclaim transient probe heaps earlier.
+	if runtime.GOOS == "ios" && debug.SetMemoryLimit(-1) > 28<<20 {
+		debug.SetMemoryLimit(28 << 20)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	config, err := p.configuration(ctx, true, vpnResolve)

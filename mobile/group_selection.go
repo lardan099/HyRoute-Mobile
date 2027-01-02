@@ -88,10 +88,18 @@ func (r *vpnFlowRouter) startGroupChecks(instance *core.Instance) {
 	if len(r.groupChecks) == 0 {
 		return
 	}
-	slots := make(chan struct{}, maxConcurrentGroupProbes)
+	limit := maxConcurrentGroupProbes
+	if !r.configuration.plan.android {
+		// Each isolated chain probe opens its own TLS and QUIC sessions
+		// inside the memory-constrained Network Extension.
+		limit = 4
+	}
+	slots := make(chan struct{}, limit)
+	// A stalled batch must never queue recovery behind all remaining nodes.
+	urgent := make(chan struct{}, 1)
 	for _, group := range r.groupChecks {
 		if group.needsProbes() {
-			go group.monitor(instance, r.configuration.groupProbeURL, slots)
+			go group.monitor(instance, r.configuration.groupProbeURL, slots, urgent)
 		}
 	}
 }
@@ -118,7 +126,7 @@ func (c *serverGroupSelector) selectOutbound() string {
 	return c.fallback
 }
 
-func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots chan struct{}) {
+func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots, urgent chan struct{}) {
 	if c.activate != nil {
 		select {
 		case <-c.activate:
@@ -127,7 +135,7 @@ func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots
 		}
 	}
 	if c.chainExit != "" {
-		c.monitorChain(instance, url, slots)
+		c.monitorChain(instance, url, slots, urgent)
 		return
 	}
 	for c.ctx.Err() == nil {
@@ -145,7 +153,18 @@ func (c *serverGroupSelector) monitor(instance *core.Instance, url string, slots
 func (c *serverGroupSelector) probeRound(instance *core.Instance, url string, slots chan struct{}, tags []string) {
 	var probes sync.WaitGroup
 	defer probes.Wait()
-	for index, tag := range tags {
+	for order := range tags {
+		index := order
+		// Probe a distinct reserve alongside the first primary, but keep
+		// the original priority and indices when storing measurements.
+		if len(tags) > len(c.primary) && order > 0 {
+			if order == 1 {
+				index = len(c.primary)
+			} else {
+				index--
+			}
+		}
+		tag := tags[index]
 		// Queue work before spawning a goroutine, even for large groups.
 		select {
 		case slots <- struct{}{}:
@@ -184,6 +203,10 @@ func (c *serverGroupSelector) probeRound(instance *core.Instance, url string, sl
 			} else {
 				c.reserveAlive = result.Alive
 			}
+			if result.Alive && len(c.verifyLive) != 0 {
+				c.pickMeasured(c.statuses)
+				c.moveFailedUDP()
+			}
 			c.mu.Unlock()
 		})
 	}
@@ -203,11 +226,12 @@ func (c *serverGroupSelector) requestCheck(check chainCheck) {
 	}
 }
 
-func (c *serverGroupSelector) monitorChain(instance *core.Instance, url string, slots chan struct{}) {
+func (c *serverGroupSelector) monitorChain(instance *core.Instance, url string, slots, urgent chan struct{}) {
 	tags := c.candidates()
 	retry := chainRetryMin
 	first := true
-	var lastCheck time.Time
+	rescan := make(chan struct{}, 1)
+	go c.watchChain(instance, url, urgent, rescan)
 	for c.ctx.Err() == nil {
 		c.probeRound(instance, url, slots, tags)
 		c.mu.Lock()
@@ -231,21 +255,23 @@ func (c *serverGroupSelector) monitorChain(instance *core.Instance, url string, 
 		} else {
 			retry = chainRetryMin
 		}
-		c.watchChain(instance, url, slots, delay, &lastCheck)
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-rescan:
+		case <-time.After(delay):
+		}
 	}
 }
 
-func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, slots chan struct{}, delay time.Duration, lastCheck *time.Time) {
-	next := time.NewTimer(delay)
-	defer next.Stop()
+func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, slots chan struct{}, rescan chan<- struct{}) {
+	var lastCheck time.Time
 	check := time.NewTicker(chainRecheckInterval)
 	defer check.Stop()
 	for {
 		var failed chainCheck
 		select {
 		case <-c.ctx.Done():
-			return
-		case <-next.C:
 			return
 		case failed = <-c.recheck:
 		case <-check.C:
@@ -265,7 +291,7 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 		if failed.udp {
 			minimum = 300 * time.Millisecond
 		}
-		if (failed.tag != "" && failed.tag != tag) || time.Since(*lastCheck) < minimum {
+		if (failed.tag != "" && failed.tag != tag) || time.Since(lastCheck) < minimum {
 			continue
 		}
 		select {
@@ -273,7 +299,7 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 		case <-c.ctx.Done():
 			return
 		}
-		*lastCheck = time.Now()
+		lastCheck = time.Now()
 		timeout := groupProbeTimeout
 		if failed.udp {
 			if other, wait := c.alternative(tag); other != "" {
@@ -301,7 +327,10 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 		c.pickMeasured(c.statuses)
 		c.moveFailedUDP()
 		c.mu.Unlock()
-		return
+		select {
+		case rescan <- struct{}{}:
+		default:
+		}
 	}
 }
 

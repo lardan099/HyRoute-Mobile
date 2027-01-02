@@ -32,16 +32,28 @@ struct TrafficCommand: Codable {
   var enabled: Bool?
   var transfer: UUID?
   var offset: Int?
+  var compact: Bool?
 
   static func readVPNJournal(send: (Data) async throws -> Data) async throws -> Data {
+    do {
+      return try await readVPNJournal(compact: false, send: send)
+    } catch {
+      try Task.checkCancellation()
+      // Discard a broken transfer. Retry from a fresh snapshot with
+      // smaller messages, never combining pages from two snapshots.
+      return try await readVPNJournal(compact: true, send: send)
+    }
+  }
+
+  private static func readVPNJournal(compact: Bool, send: (Data) async throws -> Data) async throws -> Data {
     let token = UUID()
     let encoder = JSONEncoder()
     func fetch(_ offset: Int) async throws -> Data {
-      let request = Self(action: .vpnJournal, transfer: token, offset: offset)
+      let request = Self(action: .vpnJournal, transfer: token, offset: offset, compact: compact)
       return try await send(encoder.encode(request))
     }
     let first = try await fetch(0)
-    return try await TrafficJournalTransfer.read(first: first, next: fetch)
+    return try await TrafficJournalTransfer.read(first: first, pageSize: TrafficJournalTransfer.journalPageSize(compact), next: fetch)
   }
 }
 
@@ -49,6 +61,7 @@ struct TrafficJournalTransfer {
   struct InvalidResponse: Error {}
 
   static let pageSize = 3 * 1024
+  static func journalPageSize(_ compact: Bool) -> Int { compact ? 768 : pageSize }
   static let maximumSize = 48 * 1024
   let token: UUID
   private let snapshot: Data
@@ -64,21 +77,22 @@ struct TrafficJournalTransfer {
     let offset = command.offset ?? 0
     if offset == 0 { snapshot = Self(token: token, snapshot: load()) }
     guard snapshot?.token == token else { return nil }
-    let page = snapshot?.page(at: offset)
+    let page = snapshot?.page(at: offset, size: journalPageSize(command.compact == true))
     if page?.first == 1 { snapshot = nil }
     return page
   }
 
   // The leading byte is 0 when more data is available and 1 on the last page.
-  func page(at offset: Int) -> Data? {
-    guard offset >= 0, offset < snapshot.count, offset % Self.pageSize == 0 else { return nil }
-    let end = min(offset + Self.pageSize, snapshot.count)
+  func page(at offset: Int, size: Int = Self.pageSize) -> Data? {
+    guard size > 0, size <= Self.pageSize, offset >= 0, offset < snapshot.count, offset % size == 0 else { return nil }
+    let end = min(offset + size, snapshot.count)
     var reply = Data([end == snapshot.count ? 1 : 0])
     reply.append(snapshot.subdata(in: offset..<end))
     return reply
   }
 
-  static func read(first: Data, maximumSize: Int = Self.maximumSize, next: (Int) async throws -> Data) async throws -> Data {
+  static func read(first: Data, maximumSize: Int = Self.maximumSize, pageSize: Int = Self.pageSize,
+                   next: (Int) async throws -> Data) async throws -> Data {
     if first.first == UInt8(ascii: "[") {
       // An already-running extension from the previous version can still send a raw array.
       guard first.count <= maximumSize else { throw InvalidResponse() }

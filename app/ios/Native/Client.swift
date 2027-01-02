@@ -594,7 +594,7 @@ final class Client: ObservableObject, VPNCommandTarget {
     catch { await core.record("vpn_recovery_storage_error") }
   }
 
-  func journal() async throws -> (events: [VPNJournalEvent], providerFailed: Bool) {
+  func journal() async throws -> (events: [VPNJournalEvent], providerIssue: String?) {
     #if targetEnvironment(simulator)
     if ProcessInfo.processInfo.environment["HYROUTE_LAYOUT_PREVIEW"] == "vpn-log" {
       let now = Int64(Date.now.timeIntervalSince1970 * 1000)
@@ -602,11 +602,11 @@ final class Client: ObservableObject, VPNCommandTarget {
         VPNJournalEvent(at: now, message: "VPN подключён"),
         VPNJournalEvent(at: now - 2_000, message: "Запуск передан iOS"),
         VPNJournalEvent(at: now - 4_000, message: "Запрошено подключение VPN")
-      ], false)
+      ], nil)
     }
     #endif
     let events = try await core.journal()
-    var providerFailed = false
+    var providerIssue: String?
     // A re-signed app may lack the shared group. The provider can serve its
     // private log even after the tunnel has stopped, without starting a VPN.
     if vpnStatus != .invalid, let session = manager?.connection as? NETunnelProviderSession {
@@ -616,13 +616,21 @@ final class Client: ObservableObject, VPNCommandTarget {
         privateTunnelJournal = try JSONDecoder().decode([VPNJournalEvent].self, from: raw)
       } catch {
         try Task.checkCancellation()
-        providerFailed = VPNStorage.tunnelJournal.isEmpty
+        if VPNStorage.tunnelJournal.isEmpty {
+          if error is DecodingError || error is TrafficJournalTransfer.InvalidResponse {
+            providerIssue = "Получен неполный или повреждённый журнал расширения."
+          } else if error is ProviderReply.Unavailable {
+            providerIssue = "Расширение VPN не ответило на запрос журнала."
+          } else {
+            providerIssue = "iOS отклонила запрос журнала расширения (код \((error as NSError).code))."
+          }
+        }
       }
     }
     var seen = Set<VPNJournalEvent>()
     let recent = (events + privateTunnelJournal).sorted { $0.at > $1.at }
       .filter { seen.insert($0).inserted }.prefix(160)
-    return (Array(recent), providerFailed)
+    return (Array(recent), providerIssue)
   }
 
   func setTrafficLogging(_ enabled: Bool) async throws {

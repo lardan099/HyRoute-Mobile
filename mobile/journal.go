@@ -38,6 +38,7 @@ var journalMessages = map[string]string{
 	"vpn_system_error":             "Не удалось открыть или сохранить системные настройки VPN",
 	"vpn_handoff":                  "Запуск передан iOS",
 	"vpn_provider_start":           "VPN-расширение получило запрос на запуск",
+	"vpn_memory_pressure":          "iOS предупредила VPN-расширение о нехватке памяти",
 	"vpn_provider_stop":            "iOS передала расширению причину остановки",
 	"vpn_provider_missing":         "В установленном приложении отсутствует расширение Packet Tunnel",
 	"vpn_preferences_stale":        "iOS обновила настройки VPN. Повторное чтение конфигурации",

@@ -376,7 +376,7 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 			})
 		}
 	})
-	for _, mode := range []string{"Media", "MediaHandshake", "MediaAndroid", "MediaChapter", "MediaProbe"} {
+	for _, mode := range []string{"Media", "MediaHandshake", "MediaAndroid", "MediaChapter", "MediaProbe", "MediaBusy", "MediaAuto"} {
 		t.Run(mode, func(t *testing.T) {
 			via := exit
 			via.Ports = "443"
@@ -390,6 +390,32 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 				Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: []hysteria.Profile{entry, other, via}}}},
 				Settings:      clientSettings{Selected: via.ID, Routing: json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"hy2":"entry"}}`)},
 				ServerGroups:  []serverGroup{{ID: "entry", Name: "Entry", Primary: []string{entry.ID}, Reserve: other.ID}},
+			}
+			if mode == "MediaAuto" {
+				blackhole, _ := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), 1)
+				silent := startRealityEntry(t, tlsFixture.Listener.Addr().String(), int(blackhole.Port()), vless.FlowVision)
+				auto := hysteria.Profile{ID: "entry", Name: "Auto", Protocol: hysteria.ProtoVLESS,
+					Balance: &vless.Balance{Strategy: "leastPing", FallbackNode: 1}}
+				for _, node := range []hysteria.Profile{silent, other} {
+					var number int
+					if _, err := fmt.Sscan(node.Ports, &number); err != nil {
+						t.Fatal(err)
+					}
+					auto.Balance.Nodes = append(auto.Balance.Nodes, vless.Node{Host: node.Host, Port: number, Settings: node.VLESS})
+				}
+				state.ServerGroups = nil
+				state.Subscriptions[0].Snapshot.Servers = []hysteria.Profile{auto, via}
+			}
+			if mode == "MediaBusy" {
+				// Keep the initial scan busy longer than the media client's
+				// deadline. The reserve must still be ready for a live failure.
+				blackhole, _ := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), 1)
+				silent := startRealityEntry(t, tlsFixture.Listener.Addr().String(), int(blackhole.Port()), vless.FlowVision)
+				for i := range maxConcurrentGroupProbes + 1 {
+					silent.ID = fmt.Sprintf("silent-%d", i)
+					state.Subscriptions[0].Snapshot.Servers = append(state.Subscriptions[0].Snapshot.Servers, silent)
+					state.ServerGroups[0].Primary = append(state.ServerGroups[0].Primary, silent.ID)
+				}
 			}
 			if mode == "MediaProbe" {
 				testChainMeasurement(t, state)
