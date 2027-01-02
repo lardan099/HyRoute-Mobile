@@ -25,11 +25,12 @@ const (
 )
 
 type serverGroupRoute struct {
-	primary     []string
-	fallback    string
-	toleranceMS int64
-	chainExit   string
-	onDemand    bool
+	primary      []string
+	fallback     string
+	toleranceMS  int64
+	chainExit    string
+	hysteriaExit bool
+	onDemand     bool
 }
 
 func (g serverGroupRoute) candidates() []string {
@@ -47,9 +48,10 @@ type serverGroupSelector struct {
 	current      string
 	statuses     []*observatory.OutboundStatus
 	activate     chan struct{}
-	recheck      chan string
+	recheck      chan chainCheck
 	reserveAlive bool
 	verifyLive   map[string]bool
+	udpPaths     map[string]*udpPath
 }
 
 func (r *vpnFlowRouter) prepareGroupChecks(ctx context.Context) {
@@ -70,8 +72,9 @@ func (r *vpnFlowRouter) prepareGroupChecks(ctx context.Context) {
 			check.activate = make(chan struct{})
 		}
 		if group.chainExit != "" {
-			check.recheck = make(chan string, 1)
+			check.recheck = make(chan chainCheck, 1)
 			check.verifyLive = make(map[string]bool)
+			check.udpPaths = make(map[string]*udpPath)
 			if r.journal != nil {
 				r.journal.chainChecks[tag] = check
 			}
@@ -180,9 +183,14 @@ func (c *serverGroupSelector) probeRound(instance *core.Instance, url string, sl
 
 // A destination may reject a connection even when the chain works.
 // Coalesce errors and verify the current path before switching.
-func (c *serverGroupSelector) requestCheck(tag string) {
+type chainCheck struct {
+	tag string
+	udp bool
+}
+
+func (c *serverGroupSelector) requestCheck(check chainCheck) {
 	select {
-	case c.recheck <- tag:
+	case c.recheck <- check:
 	default:
 	}
 }
@@ -203,6 +211,7 @@ func (c *serverGroupSelector) monitorChain(instance *core.Instance, url string, 
 		}
 		primary := c.pickMeasured(c.statuses)
 		reserveAlive := c.reserveAlive
+		c.moveFailedUDP()
 		c.mu.Unlock()
 		delay := groupProbeInterval
 		if primary == "" {
@@ -224,7 +233,7 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 	check := time.NewTicker(chainRecheckInterval)
 	defer check.Stop()
 	for {
-		var failed string
+		var failed chainCheck
 		select {
 		case <-c.ctx.Done():
 			return
@@ -238,8 +247,13 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 		if tag == "" {
 			tag = c.fallback
 		}
+		if failed.udp && c.udpPaths[failed.tag] != nil {
+			// A stream can still use the previous entry after a latency switch.
+			tag = failed.tag
+		}
+		path := c.udpPaths[tag]
 		c.mu.Unlock()
-		if (failed != "" && failed != tag) || time.Since(*lastCheck) < chainRetryMin {
+		if (failed.tag != "" && failed.tag != tag) || time.Since(*lastCheck) < chainRetryMin {
 			continue
 		}
 		select {
@@ -248,11 +262,20 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 			return
 		}
 		*lastCheck = time.Now()
-		ctx, cancel := context.WithTimeout(c.ctx, groupProbeTimeout)
+		timeout := groupProbeTimeout
+		if failed.udp {
+			// Leave time for the client's next QUIC Initial retransmission.
+			timeout = 1800 * time.Millisecond
+		}
+		var before uint64
+		if path != nil {
+			before = path.replies.Load()
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, timeout)
 		status := vpnProbeHTTPStatus(ctx, instance, tag, url)
 		cancel()
 		<-slots
-		if status == http.StatusNoContent {
+		if status == http.StatusNoContent || (path != nil && path.replies.Load() != before) {
 			continue
 		}
 		c.mu.Lock()
@@ -263,6 +286,7 @@ func (c *serverGroupSelector) watchChain(instance *core.Instance, url string, sl
 			c.reserveAlive = false
 		}
 		c.pickMeasured(c.statuses)
+		c.moveFailedUDP()
 		c.mu.Unlock()
 		return
 	}

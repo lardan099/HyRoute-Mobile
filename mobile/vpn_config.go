@@ -299,7 +299,7 @@ func (p *VPNPlan) configuration(ctx context.Context, tunnel bool, resolve func(c
 			// Give each entry its own path through the same configured exit.
 			if entries, ok := groups[upstream+"-balancer"]; ok && entries.chainExit == "" && entries.needsProbes() {
 				tag := target.tag + "-balancer"
-				paths := serverGroupRoute{chainExit: target.tag, toleranceMS: entries.toleranceMS}
+				paths := serverGroupRoute{chainExit: target.tag, hysteriaExit: !profile.IsVLESS(), toleranceMS: entries.toleranceMS}
 				for i, entry := range entries.candidates() {
 					path := fmt.Sprintf("%s-via-%d", target.tag, i)
 					out, err := profileOutbound(profile, ip, path)

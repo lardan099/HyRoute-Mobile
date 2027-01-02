@@ -160,7 +160,11 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return &trafficOutbound{Outbound: outbound.(proxy.Outbound), network: state.network, tag: target.tag, label: target.label, checks: state.chainChecks}, nil
+		handler := outbound.(proxy.Outbound)
+		if group := target.tag + "-balancer"; state.network.groups[group].hysteriaExit {
+			handler = &chainOutbound{Outbound: handler, instance: core.MustFromContext(ctx), checks: state.chainChecks, group: group}
+		}
+		return &trafficOutbound{Outbound: handler, network: state.network, tag: target.tag, label: target.label, checks: state.chainChecks}, nil
 	}))
 }
 
@@ -168,6 +172,7 @@ func (p *vpnConfiguration) instrumentTraffic(ctx context.Context, config *core.C
 	paths := make(map[string]bool)
 	for _, group := range p.groups {
 		if group.chainExit != "" {
+			paths[group.chainExit] = group.hysteriaExit
 			for _, path := range group.candidates() {
 				paths[path] = true
 			}
@@ -208,7 +213,7 @@ func (p *trafficOutbound) Process(ctx context.Context, link *transport.Link, dia
 			link = &transport.Link{Reader: link.Reader, Writer: chainResponseWriter{Writer: link.Writer, responses: &replies}}
 			defer func() {
 				if (replies.Load() == 0 && ctx.Err() == nil) || trafficError(result) != "" {
-					group.requestCheck(p.tag)
+					group.requestCheck(chainCheck{tag: p.tag})
 				}
 			}()
 		}

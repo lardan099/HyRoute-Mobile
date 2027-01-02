@@ -86,6 +86,47 @@ func TestLargeServerGroup(t *testing.T) {
 	}
 }
 
+func TestServerGroupKeepsUDPOnWorkingEntry(t *testing.T) {
+	c := serverGroupSelector{
+		serverGroupRoute: serverGroupRoute{primary: []string{"a", "b"}, fallback: "a"},
+		ctx:              t.Context(), verifyLive: map[string]bool{}, udpPaths: map[string]*udpPath{},
+		statuses: []*observatory.OutboundStatus{
+			{OutboundTag: "a", Alive: true, Delay: 10},
+			{OutboundTag: "b", Alive: true, Delay: 100},
+		},
+	}
+	first := c.udpPath()
+	c.statuses[0].Delay = 300
+	second := c.udpPath()
+	if first.tag != "a" || second.tag != "b" {
+		t.Fatal("new flow did not follow improved latency")
+	}
+	c.moveFailedUDP()
+	select {
+	case <-first.failed:
+		t.Fatal("latency change interrupted an established flow")
+	default:
+	}
+	c.current = ""
+	c.verifyLive["a"] = true
+	c.moveFailedUDP()
+	select {
+	case <-first.failed:
+		t.Fatal("interrupted flow without a replacement")
+	default:
+	}
+	c.current = "b"
+	c.moveFailedUDP()
+	select {
+	case <-first.failed:
+	default:
+		t.Fatal("old flow was not notified when a replacement became available")
+	}
+	if c.udpPath() != second {
+		t.Fatal("healthy replacement was discarded")
+	}
+}
+
 func TestMainServerGroupChoosesOnFirstFlow(t *testing.T) {
 	var queued []string
 	for i := range maxConcurrentGroupProbes {

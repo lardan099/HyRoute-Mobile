@@ -376,6 +376,24 @@ func TestVPNRoutesThroughEmbeddedHysteria(t *testing.T) {
 			})
 		}
 	})
+	for _, mode := range []string{"Media", "MediaHandshake", "MediaAndroid"} {
+		t.Run(mode, func(t *testing.T) {
+			via := exit
+			via.Ports = "443"
+			via.Obfs = hysteria.Obfs{Type: "gecko", Password: "test-mask"}
+			port := startServer(t, `{"type":"salamander","settings":{"password":"test-mask","packetSize":"512-1200"}}`)
+			relay, stall := stallableUDPRelay(t, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), 0)
+			entry := startRealityEntry(t, tlsFixture.Listener.Addr().String(), int(relay.Port()), vless.FlowVision)
+			other := startRealityEntry(t, tlsFixture.Listener.Addr().String(), port, vless.FlowVision)
+			other.ID, other.Name = "other", "Backup"
+			state := clientState{
+				Subscriptions: []savedSubscription{{Snapshot: importedSubscription{Servers: []hysteria.Profile{entry, other, via}}}},
+				Settings:      clientSettings{Selected: via.ID, Routing: json.RawMessage(`{"defaultAction":"tunnel","viaProfiles":{"hy2":"entry"}}`)},
+				ServerGroups:  []serverGroup{{ID: "entry", Name: "Entry", Primary: []string{entry.ID}, Reserve: other.ID}},
+			}
+			testChainMedia(t, encodeNetworkTestState(t, state), stall, mode == "MediaHandshake", mode == "MediaAndroid")
+		})
+	}
 	t.Run("GroupToGecko", func(t *testing.T) {
 		for _, tc := range []struct {
 			name            string
